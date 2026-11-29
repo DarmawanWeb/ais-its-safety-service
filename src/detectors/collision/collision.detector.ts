@@ -242,6 +242,10 @@ export class CollisionDetector implements Detector<CollisionConfig> {
         const key = collisionDedupKey(position.mmsi, other.mmsi);
         evaluated.add(key);
         remember(other.mmsi);
+        // A report older than the pair's latest evaluation (its partner's
+        // newer report came first: vessels are handled concurrently) changes
+        // nothing, also when that evaluation ended the pair.
+        if (this.tracker.isStale(key, position.time)) continue;
         const tracked = this.tracker.get(key);
         const measurement = {
           ...measurePair(position, other),
@@ -317,6 +321,11 @@ export class CollisionDetector implements Detector<CollisionConfig> {
       const closed = this.tracker.close(stale.key);
       if (closed !== undefined) transitions.push(closed);
     }
+    // Ended pairs are remembered for twice the candidate window, beyond the
+    // reach of a lagging vessel's reports.
+    this.tracker.forgetEndedBefore(
+      new Date(cutoff - context.config.MAX_AGE_S * 1000),
+    );
     await this.settle(context, transitions, eventTime, {
       reason: `not evaluated for ${context.config.MAX_AGE_S} s`,
       text: localizable(MESSAGE_KEYS.collisionResolvedStale, {

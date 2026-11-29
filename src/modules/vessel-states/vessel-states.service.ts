@@ -35,20 +35,30 @@ export const SAFETY_STATE_NOT_FOUND = 'SAFETY_STATE_NOT_FOUND';
 export class VesselStatesService {
   constructor(private readonly states: VesselStatesRepository) {}
 
-  /** Latest states matching the query, as `principal` may see them. */
+  /**
+   * Latest states matching the query, as `principal` may see them; one row
+   * more than `limit` is read to tell whether the answer is complete
+   * (`truncated`: more states matched, those of the highest MMSIs were left
+   * out).
+   */
   async list(
     query: ListVesselStatesQuery,
     principal: Principal,
     now: Date = new Date(),
-  ): Promise<VesselStateRecord[]> {
+  ): Promise<{ states: VesselStateRecord[]; truncated: boolean }> {
     const scope = safetyReadScope(principal);
-    const states = await this.states.list({
+    const rows = await this.states.list({
       ...windowOf(query, now),
       ewsStatuses: query.ewsStatus,
       collisionRisks: query.collisionRisk,
-      limit: query.limit,
+      limit: query.limit + 1,
     });
-    return states.map((state) => visibleTo(scope, state));
+    return {
+      states: rows
+        .slice(0, query.limit)
+        .map((state) => visibleTo(scope, state)),
+      truncated: rows.length > query.limit,
+    };
   }
 
   /**

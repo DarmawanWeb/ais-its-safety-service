@@ -98,6 +98,20 @@ describe('active encounters: per pair, in event time (GET /safety/encounters?act
       .json<{ data: { encounterId: string }[] }>()
       .data.map((item) => item.encounterId);
   };
+  /** `[encounterId, active]` of every encounter of `mmsi`, newest first (no filter). */
+  const activeFlags = async (
+    service: TestService,
+    mmsi: number,
+  ): Promise<[string, boolean][]> => {
+    const response = await service.app.inject({
+      method: 'GET',
+      url: `/api/v2/safety/encounters?mmsi=${mmsi}`,
+      headers: await service.authorization(authority),
+    });
+    return response
+      .json<{ data: { encounterId: string; active: boolean }[] }>()
+      .data.map((item) => [item.encounterId, item.active]);
+  };
   const publish = async (
     service: TestService,
     positions: readonly VesselPosition[],
@@ -161,12 +175,15 @@ describe('active encounters: per pair, in event time (GET /safety/encounters?act
     // The latest sample (t0 + 1 s) is 20 s old on the clock, 10 min by the wall clock.
     expect(await encounterIds(a, LAG_A, '&active=true')).toEqual([encounter]);
     expect(await encounterIds(a, LAG_A, '&active=false')).toEqual([]);
+    // Every row says so itself, with the same rule.
+    expect(await activeFlags(a, LAG_A)).toEqual([[encounter, true]]);
 
     // The clock passes the window (180 s) without a new sample of the pair: ended.
     await publish(a, [position(CLOCK, place(60, 60), 90, t0 + 200_000)]);
     await stored(db, CLOCK, t0 + 200_000);
     expect(await encounterIds(a, LAG_A, '&active=true')).toEqual([]);
     expect(await encounterIds(a, LAG_A, '&active=false')).toEqual([encounter]);
+    expect(await activeFlags(a, LAG_A)).toEqual([[encounter, false]]);
   });
 
   it('keeps one active encounter per pair across a takeover', async () => {
@@ -214,6 +231,10 @@ describe('active encounters: per pair, in event time (GET /safety/encounters?act
     ]);
     expect(await encounterIds(standby, TAKEOVER_A, '&active=false')).toEqual([
       first,
+    ]);
+    expect(await activeFlags(standby, TAKEOVER_A)).toEqual([
+      [second, true],
+      [first, false],
     ]);
   });
 });

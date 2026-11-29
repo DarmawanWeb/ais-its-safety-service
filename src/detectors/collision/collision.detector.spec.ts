@@ -134,6 +134,51 @@ describe('CollisionDetector', () => {
     ).toBe(1);
   });
 
+  // Regression (central e2e suite, scenario 7): vessels are handled
+  // concurrently, so a backlog can deliver one vessel's reports ahead of the
+  // other's. A's report after the crossing ended the pair; B's older reports
+  // from before it opened a second encounter and raised a second alert.
+  it("does not reopen a pair from a vessel's older reports after its partner's newer report ended it", async () => {
+    const { harness, encounters } = setup();
+    const a = (minutes: number) =>
+      harness.position({
+        mmsi: A,
+        ...place(0, minutes / 5),
+        sog: 12,
+        cog: 0,
+        time: after(minutes * 60),
+        ...underWay,
+      });
+    const b = (minutes: number) =>
+      harness.position({
+        mmsi: B,
+        ...place(2 - minutes / 5, 2),
+        sog: 12,
+        cog: 270,
+        time: after(minutes * 60 + 1),
+        ...underWay,
+      });
+    // Together until 9 min (high), then A runs a minute ahead, past the
+    // crossing at 10 min (within COLLISION_MAX_AGE_S of B's reports).
+    for (let minutes = 0; minutes <= 9; minutes += 0.5) {
+      await a(minutes);
+      await b(minutes);
+    }
+    await a(9.5);
+    await a(10.5);
+    // B's lagging reports: 9.5 min is still before the crossing.
+    for (let minutes = 9.5; minutes <= 12.5; minutes += 0.5) await b(minutes);
+    for (let minutes = 11; minutes <= 12.5; minutes += 0.5) await a(minutes);
+
+    expect(
+      harness.alertsOf('collision').map((alert) => alert.severity),
+    ).toEqual(['warning', 'critical']);
+    expect(harness.resolutions).toHaveLength(1);
+    expect(
+      new Set(encounters.samples.map((sample) => sample.encounterId)).size,
+    ).toBe(1);
+  });
+
   it.each([
     ['predicted at anchor', { predictedNavstatus: 1 as const }],
     ['moored', { navstatus: 5 }],

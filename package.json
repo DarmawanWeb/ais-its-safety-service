@@ -1,6 +1,6 @@
 {
   "name": "ais-its-safety-service",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Navigational safety analytics (pipeline Early Warning System, collision risk CPA/TCPA) built on the Detector SDK",
   "displayName": "AIS ITS Safety Service",
@@ -35,8 +35,8 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "@darmawanweb/ais-its-contracts": "^0.4.0",
-    "@darmawanweb/ais-its-nest": "^0.3.0",
+    "@darmawanweb/ais-its-contracts": "^0.4.2",
+    "@darmawanweb/ais-its-nest": "^0.3.2",
     "@nestjs/common": "^12.5.1",
     "@nestjs/core": "^12.5.1",
     "@nestjs/platform-fastify": "^12.5.1",

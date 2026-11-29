@@ -7,7 +7,7 @@ import {
 } from '@darmawanweb/ais-its-nest/analytics';
 import { describe, expect, it } from 'vitest';
 
-import { RecordingStateSink } from '../__testing__/fakes.js';
+import { RecordingStateSink, StoredStatesFake } from '../__testing__/fakes.js';
 import { EwsDetector } from './ews.detector.js';
 
 /** A north–south pipeline along 112.70°E from 6.90°S to 6.80°S. */
@@ -40,7 +40,7 @@ function setup(
 ) {
   const states = new RecordingStateSink();
   const harness = DetectorTestHarness.create({
-    detectors: [new EwsDetector(states)],
+    detectors: [new EwsDetector(states, new StoredStatesFake(states))],
     distanceModel: 'sphere',
     alertCooldownMs: COOLDOWN_MS,
     persistence,
@@ -263,6 +263,92 @@ describe('EwsDetector', () => {
       'zone is no longer an active pipeline',
       'zone is no longer an active pipeline',
     ]);
+  });
+
+  describe('states of a vessel that reports nothing after its pipeline changed', () => {
+    /** A second pipeline 2 km east of the first. */
+    const EAST_LINE: GeoJsonGeometry = {
+      type: 'LineString',
+      coordinates: [
+        [east(2000).lon, -6.9],
+        [east(2000).lon, -6.8],
+      ],
+    };
+
+    it('re-assesses the stored state over the remaining pipelines when the zone is deleted', async () => {
+      const { harness, states } = setup();
+      const zone = await harness.zone({ kind: 'pipeline', geometry: LINE });
+      const other = await harness.zone({
+        kind: 'pipeline',
+        geometry: EAST_LINE,
+      });
+      const stopped = MMSI + 7;
+      const far = MMSI + 8;
+      await harness.position({ mmsi: stopped, ...east(300), ...anchored });
+      await harness.position({ mmsi: far, ...east(-1500), ...anchored });
+      const before = states.last(stopped);
+      expect(before?.ews).toMatchObject({
+        ewsStatus: 0,
+        nearestPipelineZoneId: zone.id,
+      });
+
+      await harness.removeZone(zone.id);
+      expect(harness.resolutions.map((r) => r.reason)).toEqual([
+        'pipeline zone deleted',
+        'pipeline zone deleted',
+      ]);
+      // The vessel 300 m east of the deleted line is 1700 m from the other
+      // one: warning there, with the stored event time and kinematics.
+      expect(states.last(stopped)).toEqual({
+        mmsi: stopped,
+        kinematics: before?.kinematics,
+        ews: {
+          ewsStatus: 1,
+          pipelineDistanceM: expect.closeTo(1700, 0) as unknown,
+          nearestPipelineZoneId: other.id,
+          nearestPipelineOrgId: null,
+          evaluatedAt: before?.ews?.evaluatedAt,
+        },
+      });
+      // 3.5 km from the other line: safe.
+      expect(states.last(far)?.ews).toMatchObject({
+        ewsStatus: 3,
+        nearestPipelineZoneId: other.id,
+      });
+      // A re-assessment raises nothing: the next position does.
+      expect(harness.alertsOf('ews')).toHaveLength(2);
+    });
+
+    it('re-assesses on activation what changed while standing by, and without pipelines reports safe', async () => {
+      const { harness, states } = setup();
+      const zone = await harness.zone({ kind: 'pipeline', geometry: LINE });
+      await harness.position({ mmsi: MMSI, ...east(300), ...anchored });
+      await harness.deactivate();
+      await harness.removeZone(zone.id);
+      expect(states.last(MMSI)?.ews?.ewsStatus).toBe(0);
+
+      await harness.activate();
+      expect(states.last(MMSI)?.ews).toMatchObject({
+        ewsStatus: 3,
+        pipelineDistanceM: null,
+        nearestPipelineZoneId: null,
+      });
+    });
+
+    it('re-assesses the vessels of other organizations when a global pipeline becomes private', async () => {
+      const { harness, states } = setup();
+      const zone = await harness.zone({ kind: 'pipeline', geometry: LINE });
+      await harness.position({ mmsi: MMSI, ...east(300), ...anchored });
+      await harness.zone({
+        ...zone,
+        orgId: '0195f3c4-0000-7000-8000-00000000000a',
+        updatedAt: new Date('2026-01-02T00:00:00Z').toISOString(),
+      });
+      expect(states.last(MMSI)?.ews).toMatchObject({
+        ewsStatus: 3,
+        nearestPipelineZoneId: null,
+      });
+    });
   });
 
   it('honours EWS_DANGER_M / EWS_WARNING_M and refuses inconsistent thresholds', async () => {

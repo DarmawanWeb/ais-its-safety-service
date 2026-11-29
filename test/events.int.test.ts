@@ -13,7 +13,7 @@ import {
 import { type Database, DRIZZLE_DB } from '@darmawanweb/ais-its-nest/db';
 import { EventPublisher } from '@darmawanweb/ais-its-nest/nats';
 import { waitFor } from '@darmawanweb/ais-its-nest/testing';
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import * as schema from '../src/db/schema.js';
@@ -358,6 +358,15 @@ describe('events and encounters (review findings: invariant, event time, windows
   it('filters active encounters: latest sample at risk and recent (event time)', async () => {
     const encounters = service.app.get(EncountersRepository);
     const now = Date.now();
+    // The cut-off is measured on the collision detector's event clock (the
+    // newest collision_evaluated_at of any vessel): other files may have left
+    // it behind the wall clock, so this test sets it to now.
+    await db.execute(sql`
+      INSERT INTO vessel_state (mmsi, time, geom, sog, cog, hdg, navstatus, pred_navstatus,
+                                collision_evaluated_at, evaluated_at)
+      VALUES (525860099, ${new Date(now)}, ST_SetSRID(ST_MakePoint(106.9, -1.9), 4326)::geography,
+              0, 0, 511, 0, 0, ${new Date(now)}, ${new Date(now)})
+      ON CONFLICT (mmsi) DO UPDATE SET collision_evaluated_at = EXCLUDED.collision_evaluated_at`);
     const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000);
     const pair = (index: number) => 525_860_001 + index * 2;
     const report = (mmsi: number, time: Date, lon: number) => ({

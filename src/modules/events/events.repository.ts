@@ -39,7 +39,10 @@ export interface EventFilter {
 }
 
 /** A stored event row with its coordinates. */
-type EventRow = Omit<typeof events.$inferSelect, 'geom'> & {
+type EventRow = Omit<
+  typeof events.$inferSelect,
+  'geom' | 'resolutionEventId' | 'resolutionAnnouncedAt'
+> & {
   readonly lat: number | null;
   readonly lon: number | null;
 };

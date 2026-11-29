@@ -69,14 +69,15 @@ describe('EncountersService active cut-off (event time)', () => {
     );
   });
 
-  it('reads no clock without `active`, and keeps the cut-off of the first page in the cursor', async () => {
+  it('reads the cut-off for every first page (each row carries `active`), and keeps it in the cursor', async () => {
     const clock = new Date(NOW.getTime() - 240_000);
     const { service, collisionClock, query, filter } = setup(clock);
+    const since = new Date(clock.getTime() - WINDOW_MS);
     await service.list(query(undefined), authority, NOW);
     expect(filter()?.activity).toBeUndefined();
-    expect(collisionClock).not.toHaveBeenCalled();
+    expect(filter()?.activeSince).toEqual(since);
+    expect(collisionClock).toHaveBeenCalledTimes(1);
 
-    const since = new Date(clock.getTime() - WINDOW_MS);
     const cursor = encodeCursor({
       encounterId: '0195f3c4-0000-7000-8000-0000000000e1',
       from: new Date(NOW.getTime() - 86_400_000).toISOString(),
@@ -85,6 +86,8 @@ describe('EncountersService active cut-off (event time)', () => {
     });
     await service.list(query(true, cursor), authority, NOW);
     expect(filter()?.activity).toEqual({ active: true, since });
-    expect(collisionClock).not.toHaveBeenCalled();
+    await service.list(query(undefined, cursor), authority, NOW);
+    expect(filter()?.activeSince).toEqual(since);
+    expect(collisionClock).toHaveBeenCalledTimes(1);
   });
 });

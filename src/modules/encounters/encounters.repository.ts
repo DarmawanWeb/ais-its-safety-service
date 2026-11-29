@@ -229,6 +229,7 @@ export class EncountersRepository {
       this.db,
       groups.flatMap((group) => [group.mmsiA, group.mmsiB]),
     );
+    const active = await this.activeOf(groups, filter.activeSince);
     return groups.map((group) => ({
       encounterId: group.encounterId,
       mmsiA: group.mmsiA,
@@ -239,7 +240,50 @@ export class EncountersRepository {
       lastSampleAt: group.lastSampleAt,
       peakRisk: riskOfRank(group.peakRank),
       minCpaNm: group.minCpaNm,
+      active: active.has(group.encounterId),
       history: history.get(group.encounterId) ?? [],
     }));
+  }
+
+  /**
+   * The encounters of `groups` still in progress at `since`, by the rule of
+   * the `active` filter: the latest sample of each pair at or after `since`
+   * names the one encounter of the pair that can be active, and is active
+   * when its band is above `none` (an encounter followed by a newer one of
+   * the same pair has ended).
+   */
+  private async activeOf(
+    groups: readonly { mmsiA: number; mmsiB: number }[],
+    since: Date,
+  ): Promise<Set<string>> {
+    const pairs = new Map(
+      groups.map((group) => [
+        `${String(group.mmsiA)}:${String(group.mmsiB)}`,
+        group,
+      ]),
+    );
+    const rows = await this.db
+      .selectDistinctOn([encounters.mmsiA, encounters.mmsiB], {
+        encounterId: encounters.encounterId,
+        risk: encounters.risk,
+      })
+      .from(encounters)
+      .where(
+        and(
+          gte(encounters.time, since),
+          or(
+            ...[...pairs.values()].map((pair) =>
+              and(
+                eq(encounters.mmsiA, pair.mmsiA),
+                eq(encounters.mmsiB, pair.mmsiB),
+              ),
+            ),
+          ),
+        ),
+      )
+      .orderBy(encounters.mmsiA, encounters.mmsiB, desc(encounters.time));
+    return new Set(
+      rows.filter((row) => row.risk !== 'none').map((row) => row.encounterId),
+    );
   }
 }

@@ -115,7 +115,9 @@ are published, consumers drain, the state writer flushes, NATS drains and the po
 2. `ews` measures the distance to the nearest active `pipeline` zone line that applies to the
    vessel — global zones and its organization's own (Turf.js semantics, metres) — and classifies it; `collision` queries the neighbours within `COLLISION_SEARCH_RADIUS_NM`
    seen within `COLLISION_MAX_AGE_S`, aligns the candidate to the position's time (dead reckoning),
-   computes CPA/TCPA and the band with hysteresis.
+   computes CPA/TCPA and the band with hysteresis. An evaluation older than the pair's latest one —
+   the other vessel's newer report was handled first (vessels run concurrently) — changes nothing,
+   also right after that newer evaluation ended the pair.
 3. Each detector raises or resolves its alerts through the `AlertEmitter` (one state machine per
    `dedupKey`: raised → escalated → de-escalated / unchanged / suppressed → resolved) — the hook
    writes `events` **before** `alert.raised.v1` / `alert.resolved.v1` is published; repeats of an
@@ -157,7 +159,11 @@ risk, not every state. `nearest_pipeline_org_id` (migration `0002`) records the 
 org-owned pipeline zone: the REST API shows that zone and its distance to the owner and to
 authorities only, and the shared `SAFETY` stream never carries them. Migration `0003` indexes
 `vessel_state.collision_evaluated_at` (partial, non-null): its maximum is the collision detector's
-event clock, against which `GET /safety/encounters?active` measures its window. Encounters group
+event clock, against which `GET /safety/encounters?active` measures its window. Migration `0004`
+adds `events.resolution_event_id` / `resolution_announced_at` (the id of the `alert.resolved.v1`
+that announces a resolution and when JetStream stored it, partial index `events_unannounced_idx`
+of the rows still waiting, [Events](#events)) and the partial index `vessel_state_pipeline_idx`
+(`nearest_pipeline_zone_id`, the states of a changed pipeline). Encounters group
 samples by `encounter_id` from the first band above `none` to the return to `none`; an unchanged
 band is sampled at most every `COLLISION_SAMPLE_INTERVAL_S`.
 
@@ -167,18 +173,18 @@ Routes live under `/api/v2` (OpenAPI: `/docs`, `/openapi.json`, committed as
 [`openapi.json`](openapi.json)); errors are RFC 9457 problem details (`application/problem+json`,
 stable `code`). Every route requires a signed-in user (global default-deny guard).
 
-| Method | Path                            | Permission                         | What                                                                                                                                                                                                                                                                                                                        |
-| ------ | ------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/api/v2/safety/vessels`        | `safety:read`                      | latest safety states `?bbox&ewsStatus=0,1&collisionRisk=medium,high&since&limit` (array, by MMSI; default: positions of the last 24 h, ≤ 5 000), with `vessel` `{ id, name, typeCode }` and `nearestPipeline` `{ id, code, name }`                                                                                          |
-| GET    | `/api/v2/safety/vessels/:mmsi`  | `safety:read`                      | one vessel's state; `404 SAFETY_STATE_NOT_FOUND`; `400 VALIDATION_FAILED` (`field: 'mmsi'`) unless 9 digits                                                                                                                                                                                                                 |
-| GET    | `/api/v2/safety/stats`          | `safety:read`                      | vessels at risk `?bbox&since` → `{ ews: { danger, warning, methodId }, collision: { high, medium, methodId }, since, at }`: the states `GET /safety/vessels` lists for the same window (default 24 h), counted in the database without its `limit` (**Stats** below)                                                        |
-| GET    | `/api/v2/safety/events`         | `safety:read`                      | detector events `?detector&severity&status&mmsi&from&to&bbox&cursor&limit`, newest first (default 7 days, ≤ 366 days; `status=open` without `from`: every open occurrence), cursor page; `vessel` / `relatedVessel` identities, texts in `data` / `resolution`                                                              |
-| GET    | `/api/v2/safety/events/:id`     | `safety:read`                      | one event; `404 SAFETY_EVENT_NOT_FOUND` (also outside the tenancy); `400 VALIDATION_FAILED` (`field: 'id'`) for a malformed UUID                                                                                                                                                                                            |
-| GET    | `/api/v2/safety/encounters`     | `safety:read`                      | collision encounters with CPA/TCPA history `?from&to&risk&mmsi&encounterId&active&bbox&cursor&limit` (newest encounter first, default 24 h, ≤ 31 days; `risk` = peak band; the cursor keeps the first page's window and `active` cut-off); `vesselA` / `vesselB`, `messageKey` / `messageParams`, per sample `cpaPositions` |
-| GET    | `/api/v2/safety/detectors`      | `safety:read`                      | detectors of this instance: enabled, method ids, active thresholds                                                                                                                                                                                                                                                          |
-| GET    | `/api/v2/safety/methodology`    | any signed-in user                 | methods implemented here with their catalog entries and references                                                                                                                                                                                                                                                          |
-| GET    | `/health/live`, `/health/ready` | public                             | liveness; readiness (database, NATS)                                                                                                                                                                                                                                                                                        |
-| GET    | `/metrics`                      | public (not routed by the gateway) | Prometheus metrics                                                                                                                                                                                                                                                                                                          |
+| Method | Path                            | Permission                         | What                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------ | ------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/v2/safety/vessels`        | `safety:read`                      | latest safety states `?bbox&ewsStatus=0,1&collisionRisk=medium,high&since&limit` (array, by MMSI; default: positions of the last 24 h, `limit` 5 000 ≤ 10 000; header `X-Truncated: true` when more states matched, the highest MMSIs left out), with `vessel` `{ id, name, typeCode }` and `nearestPipeline` `{ id, code, name }`                                                            |
+| GET    | `/api/v2/safety/vessels/:mmsi`  | `safety:read`                      | one vessel's state; `404 SAFETY_STATE_NOT_FOUND`; `400 VALIDATION_FAILED` (`field: 'mmsi'`) unless 9 digits                                                                                                                                                                                                                                                                                   |
+| GET    | `/api/v2/safety/stats`          | `safety:read`                      | vessels at risk `?bbox&since` → `{ ews: { danger, warning, methodId }, collision: { high, medium, methodId }, since, at }`: the states `GET /safety/vessels` lists for the same window (default 24 h), counted in the database without its `limit` (**Stats** below)                                                                                                                          |
+| GET    | `/api/v2/safety/events`         | `safety:read`                      | detector events `?detector&severity&status&mmsi&from&to&bbox&cursor&limit`, newest first (default 7 days, ≤ 366 days; `status=open` without `from`: every open occurrence), cursor page; `vessel` / `relatedVessel` identities, texts in `data` / `resolution`                                                                                                                                |
+| GET    | `/api/v2/safety/events/:id`     | `safety:read`                      | one event; `404 SAFETY_EVENT_NOT_FOUND` (also outside the tenancy); `400 VALIDATION_FAILED` (`field: 'id'`) for a malformed UUID                                                                                                                                                                                                                                                              |
+| GET    | `/api/v2/safety/encounters`     | `safety:read`                      | collision encounters with CPA/TCPA history `?from&to&risk&mmsi&encounterId&active&bbox&cursor&limit` (newest encounter first, default 24 h, ≤ 31 days; `risk` = peak band; the cursor keeps the first page's window and `active` cut-off); `active` per encounter (the rule of the filter, also without it), `vesselA` / `vesselB`, `messageKey` / `messageParams`, per sample `cpaPositions` |
+| GET    | `/api/v2/safety/detectors`      | `safety:read`                      | detectors of this instance: enabled, method ids, active thresholds                                                                                                                                                                                                                                                                                                                            |
+| GET    | `/api/v2/safety/methodology`    | any signed-in user                 | methods implemented here with their catalog entries and references                                                                                                                                                                                                                                                                                                                            |
+| GET    | `/health/live`, `/health/ready` | public                             | liveness; readiness (database, NATS)                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/metrics`                      | public (not routed by the gateway) | Prometheus metrics                                                                                                                                                                                                                                                                                                                                                                            |
 
 Tenancy (spec §8.5): safety **states** are shared across tenants, except the nearest pipeline when
 it is an org-owned zone: `nearestPipelineZoneId`, `nearestPipeline` and `pipelineDistanceM` are
@@ -204,7 +210,8 @@ One statement over the partial index `vessel_state_at_risk_idx` (no `limit`: the
 does not apply). The response echoes the `since` applied, `at` is when the counts were taken, and
 each group names its method (`ews.pipeline_distance_status`, `collision.cpa_tcpa`). The counts
 follow the stored states. A vessel that stops reporting keeps its last EWS status until `since`
-passes it (see the parity notes). Its collision band falls back to `none` when the active
+passes it (see the parity notes), unless its pipeline zone is deleted, deactivated or made private:
+its state is then re-assessed over the remaining pipelines. Its collision band falls back to `none` when the active
 collision detector ends the pair: on an evaluation without risk, or at its next 30 s tick once
 the pair was not evaluated for `COLLISION_MAX_AGE_S` of event time. A pair the previous active
 instance followed before a takeover or restart and that never reports again is not followed by
@@ -268,8 +275,15 @@ deactivation or on a graceful stop. A re-raise within the window reopens the sam
 (`suppressed`, or escalated) and cancels the announcement, so flapping adds no notifications and the
 inbox never shows resolved what a detector holds open. The consumer contract (notification):
 resolve the unresolved inbox alert with this `dedupKey` unless it merged an occurrence later than
-`resolvedAt`, do nothing when there is none, be idempotent by event id. A crash inside the cooldown
-window loses that announcement (the resolution itself is stored). **Roll out after notification**
+`resolvedAt`, do nothing when there is none, be idempotent by event id. The resolution is stored
+with the id of the event that will announce it (`events.resolution_event_id`, kit 0.3.1 K6) and
+marked announced once JetStream stored it (`resolution_announced_at`). Should the instance crash or
+lose its role within the cooldown, the **next active instance announces it at once** on activation,
+with the same event id (`DetectorEventsRepository.loadUnannounced`: resolutions of the last day
+recorded but never confirmed); an announcement the lost instance did make before it could confirm
+it is deduplicated by the event id (JetStream's duplicate window, consumers' idempotency). A re-raise
+after such an announcement opens a new occurrence (the announcement drops the key's cooldown entry).
+**Roll out after notification**
 0.4 / kit 0.3: an older notification acknowledges and skips `alert.resolved.v1`.
 
 Payload examples (`data` of the envelope):
@@ -347,46 +361,48 @@ Every variable is listed with its development default in [`.env.example`](.env.e
 service refuses to start on invalid values (including invalid `EWS_*` / `COLLISION_*` values or an
 unknown `DETECTORS` entry) and prints every problem.
 
-| Variable                                                | Default                                                  | Notes                                                                                                          |
-| ------------------------------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                                              | `development`                                            | `development` \| `test` \| `production`                                                                        |
-| `SERVICE_NAME`                                          | `safety`                                                 | logs, metrics, event `source`, consumer names                                                                  |
-| `SERVICE_VERSION`                                       | `package.json` version                                   |                                                                                                                |
-| `HOST` / `PORT`                                         | `0.0.0.0` / `3011`                                       | spec §3                                                                                                        |
-| `LOG_LEVEL` / `LOG_PRETTY`                              | `info` / `true` in development                           | pino JSON otherwise                                                                                            |
-| `SHUTDOWN_TIMEOUT_MS`                                   | `30000`                                                  | graceful shutdown deadline                                                                                     |
-| `DATABASE_URL`                                          | `postgres://safety_svc:safety_svc@localhost:5432/aisits` | role `safety_svc`                                                                                              |
-| `DATABASE_SCHEMA`                                       | `safety`                                                 | `search_path=safety,public`                                                                                    |
-| `DATABASE_POOL_MAX`                                     | `10`                                                     |                                                                                                                |
-| `DATABASE_STATEMENT_TIMEOUT_MS`                         | `30000`                                                  |                                                                                                                |
-| `DB_MIGRATE_ON_BOOT`                                    | `true`                                                   | also `pnpm migrate`                                                                                            |
-| `NATS_URL`                                              | `nats://localhost:4222`                                  | comma separated list allowed                                                                                   |
-| `NATS_DURABLE_PREFIX`                                   | empty                                                    | prefix of durable consumer names (tests)                                                                       |
-| `AUTH_JWKS_URL`                                         | `http://localhost:3001/.well-known/jwks.json`            | access tokens are verified locally (cached JWKS)                                                               |
-| `AUTH_ISSUER` / `AUTH_AUDIENCE`                         | `ais-its-auth` / `ais-its-api`                           |                                                                                                                |
-| `AUTH_INTERNAL_URL`                                     | `http://localhost:3001`                                  | API-key introspection (no route of this service accepts API keys)                                              |
-| `INTERNAL_TOKEN`                                        | `dev-internal-token-change-me`                           | ≥ 16 characters and changed in production                                                                      |
-| `CORS_ORIGINS`                                          | `http://localhost:5173,http://localhost:8000`            |                                                                                                                |
-| `TRUSTED_PROXIES`                                       | `loopback,linklocal,uniquelocal`                         | production: the gateway's address/CIDR only (a warning is logged at boot while the default is in effect)       |
-| `PUBLIC_BASE_URL`                                       | `http://localhost:8000`                                  |                                                                                                                |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`                           | unset                                                    | OTLP/HTTP tracing when set                                                                                     |
-| `SAFETY_STATE_HEARTBEAT_S`                              | `300`                                                    | longest interval (event time) between two publications of an unchanged state (10–86 400)                       |
-| `SAFETY_STATE_FLUSH_MS`                                 | `250`                                                    | batching interval of the state writer (20–10 000)                                                              |
-| `DETECTOR_CONCURRENCY`                                  | `8`                                                      | vessels evaluated in parallel (1–64)                                                                           |
-| `DETECTOR_PINNED_TTL_MS`                                | `30000`                                                  | pinned TTL of the exclusive position consumer (3 000–300 000): the failover time when the active instance dies |
-| `ALERT_COOLDOWN_S`                                      | `600`                                                    | AlertEmitter cooldown: no re-publication of a key's severity within it; `alert.resolved.v1` waits for its end  |
-| `PROJECTION_CATCH_UP_TIMEOUT_MS`                        | `60000`                                                  | how long startup waits for the `GEO` / `FLEET` snapshots                                                       |
-| `DETECTORS`                                             | all (`ews,collision`)                                    | comma separated subset run by this instance                                                                    |
-| `EWS_DANGER_M`                                          | `500`                                                    | danger distance, m (legacy)                                                                                    |
-| `EWS_WARNING_M`                                         | `1750`                                                   | warning distance, m (legacy); must exceed `EWS_DANGER_M`                                                       |
-| `COLLISION_SEARCH_RADIUS_NM`                            | `6`                                                      | candidate radius, nm (≤ 50)                                                                                    |
-| `COLLISION_MAX_AGE_S`                                   | `120`                                                    | candidates seen within this window, s (≤ 600)                                                                  |
-| `COLLISION_MIN_SOG_KN`                                  | `0.5`                                                    | slower vessels are excluded, kn                                                                                |
-| `COLLISION_HIGH_CPA_NM` / `COLLISION_HIGH_TCPA_MIN`     | `0.25` / `6`                                             | band `high` (critical alert)                                                                                   |
-| `COLLISION_MEDIUM_CPA_NM` / `COLLISION_MEDIUM_TCPA_MIN` | `0.5` / `12`                                             | band `medium` (warning alert)                                                                                  |
-| `COLLISION_LOW_CPA_NM` / `COLLISION_LOW_TCPA_MIN`       | `1` / `20`                                               | band `low` (state only); limits must grow from high to low                                                     |
-| `COLLISION_HYSTERESIS`                                  | `0.2`                                                    | a pair keeps its band until it leaves the limits widened by this fraction                                      |
-| `COLLISION_SAMPLE_INTERVAL_S`                           | `30`                                                     | minimum interval between two stored samples of an unchanged encounter (0 = every evaluation)                   |
+| Variable                                                | Default                                                  | Notes                                                                                                                                                                                                             |
+| ------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                              | `development`                                            | `development` \| `test` \| `production`                                                                                                                                                                           |
+| `SERVICE_NAME`                                          | `safety`                                                 | logs, metrics, event `source`, consumer names                                                                                                                                                                     |
+| `SERVICE_VERSION`                                       | `package.json` version                                   |                                                                                                                                                                                                                   |
+| `HOST` / `PORT`                                         | `0.0.0.0` / `3011`                                       | spec §3                                                                                                                                                                                                           |
+| `LOG_LEVEL` / `LOG_PRETTY`                              | `info` / `true` in development                           | pino JSON otherwise                                                                                                                                                                                               |
+| `SHUTDOWN_TIMEOUT_MS`                                   | `30000`                                                  | graceful shutdown deadline                                                                                                                                                                                        |
+| `DATABASE_URL`                                          | `postgres://safety_svc:safety_svc@localhost:5432/aisits` | role `safety_svc`                                                                                                                                                                                                 |
+| `DATABASE_SCHEMA`                                       | `safety`                                                 | `search_path=safety,public`                                                                                                                                                                                       |
+| `DATABASE_POOL_MAX`                                     | `10`                                                     |                                                                                                                                                                                                                   |
+| `DATABASE_STATEMENT_TIMEOUT_MS`                         | `30000`                                                  |                                                                                                                                                                                                                   |
+| `DB_MIGRATE_ON_BOOT`                                    | `true`                                                   | also `pnpm migrate`                                                                                                                                                                                               |
+| `NATS_URL`                                              | `nats://localhost:4222`                                  | comma separated list allowed                                                                                                                                                                                      |
+| `NATS_USER` / `NATS_PASSWORD`                           | unset                                                    | NATS credentials (secret; or `NATS_TOKEN`, `NATS_CREDS_FILE`, `NATS_NKEY_SEED`; kit 0.3.2); production: required (warning at connect otherwise, unless `NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise) |
+| `NATS_TLS_CA_FILE`                                      | unset                                                    | CA bundle of the NATS server certificate (`tls://` URLs with a private CA)                                                                                                                                        |
+| `NATS_DURABLE_PREFIX`                                   | empty                                                    | prefix of durable consumer names (tests)                                                                                                                                                                          |
+| `AUTH_JWKS_URL`                                         | `http://localhost:3001/.well-known/jwks.json`            | access tokens are verified locally (cached JWKS)                                                                                                                                                                  |
+| `AUTH_ISSUER` / `AUTH_AUDIENCE`                         | `ais-its-auth` / `ais-its-api`                           |                                                                                                                                                                                                                   |
+| `AUTH_INTERNAL_URL`                                     | `http://localhost:3001`                                  | API-key introspection (no route of this service accepts API keys)                                                                                                                                                 |
+| `INTERNAL_TOKEN`                                        | `dev-internal-token-change-me`                           | ≥ 16 characters and changed in production                                                                                                                                                                         |
+| `CORS_ORIGINS`                                          | `http://localhost:5173,http://localhost:8000`            |                                                                                                                                                                                                                   |
+| `TRUSTED_PROXIES`                                       | `loopback,linklocal,uniquelocal`                         | production: the gateway's address/CIDR only (a warning is logged at boot while the default is in effect)                                                                                                          |
+| `PUBLIC_BASE_URL`                                       | `http://localhost:8000`                                  |                                                                                                                                                                                                                   |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`                           | unset                                                    | OTLP/HTTP tracing when set                                                                                                                                                                                        |
+| `SAFETY_STATE_HEARTBEAT_S`                              | `300`                                                    | longest interval (event time) between two publications of an unchanged state (10–86 400)                                                                                                                          |
+| `SAFETY_STATE_FLUSH_MS`                                 | `250`                                                    | batching interval of the state writer (20–10 000)                                                                                                                                                                 |
+| `DETECTOR_CONCURRENCY`                                  | `8`                                                      | vessels evaluated in parallel (1–64)                                                                                                                                                                              |
+| `DETECTOR_PINNED_TTL_MS`                                | `30000`                                                  | pinned TTL of the exclusive position consumer (3 000–300 000): the failover time when the active instance dies                                                                                                    |
+| `ALERT_COOLDOWN_S`                                      | `600`                                                    | AlertEmitter cooldown: no re-publication of a key's severity within it; `alert.resolved.v1` waits for its end                                                                                                     |
+| `PROJECTION_CATCH_UP_TIMEOUT_MS`                        | `60000`                                                  | how long startup waits for the `GEO` / `FLEET` snapshots                                                                                                                                                          |
+| `DETECTORS`                                             | all (`ews,collision`)                                    | comma separated subset run by this instance                                                                                                                                                                       |
+| `EWS_DANGER_M`                                          | `500`                                                    | danger distance, m (legacy)                                                                                                                                                                                       |
+| `EWS_WARNING_M`                                         | `1750`                                                   | warning distance, m (legacy); must exceed `EWS_DANGER_M`                                                                                                                                                          |
+| `COLLISION_SEARCH_RADIUS_NM`                            | `6`                                                      | candidate radius, nm (≤ 50)                                                                                                                                                                                       |
+| `COLLISION_MAX_AGE_S`                                   | `120`                                                    | candidates seen within this window, s (≤ 600)                                                                                                                                                                     |
+| `COLLISION_MIN_SOG_KN`                                  | `0.5`                                                    | slower vessels are excluded, kn                                                                                                                                                                                   |
+| `COLLISION_HIGH_CPA_NM` / `COLLISION_HIGH_TCPA_MIN`     | `0.25` / `6`                                             | band `high` (critical alert)                                                                                                                                                                                      |
+| `COLLISION_MEDIUM_CPA_NM` / `COLLISION_MEDIUM_TCPA_MIN` | `0.5` / `12`                                             | band `medium` (warning alert)                                                                                                                                                                                     |
+| `COLLISION_LOW_CPA_NM` / `COLLISION_LOW_TCPA_MIN`       | `1` / `20`                                               | band `low` (state only); limits must grow from high to low                                                                                                                                                        |
+| `COLLISION_HYSTERESIS`                                  | `0.2`                                                    | a pair keeps its band until it leaves the limits widened by this fraction                                                                                                                                         |
+| `COLLISION_SAMPLE_INTERVAL_S`                           | `30`                                                     | minimum interval between two stored samples of an unchanged encounter (0 = every evaluation)                                                                                                                      |
 
 `REDIS_URL` is part of the platform base schema but not used: detector state lives in memory.
 
@@ -412,7 +428,19 @@ with `maxUnavailable: 0`, compose: start the new container before stopping the o
 - **Graceful stop** (rollout): the position consumer releases its pin at once, pending resolutions
   are published, and a standby takes over with its next pull. A crashed or frozen active instance
   is replaced once it pulled nothing for `DETECTOR_PINNED_TTL_MS` (30 s; idle instances keep their
-  pin, the kit pulls every third of it).
+  pin, the kit pulls every third of it); the resolutions it had not announced yet are announced by
+  the new active instance on activation ([Events](#events)).
+- **Cut off or paused** (kit 0.3.1): an active instance without contact with the NATS server for
+  `pinContactTimeoutMs(DETECTOR_PINNED_TTL_MS)` (half the TTL, 15 s at 30 s) gives its role up
+  (reason `contact_lost`) before the server pins a standby, and its detectors stop ticking at once;
+  a process that did not run that long (`SIGSTOP`, a blocked event loop) deactivates with `paused`,
+  hands back the positions it buffered and asks the server whether it still holds the pin before it
+  handles anything again (the activation reloads the open occurrences first). Positions handed back
+  across a pause the instance survives come back after newer ones of the same vessel and are dropped
+  as stale by the SDK (`aisits_detector_positions_total{outcome="stale"}`). Both are counted by
+  `aisits_events_consumer_deactivations_total{consumer,reason}` (also `unpinned` for a takeover and
+  `stopped` for a rollout) and logged (`No contact with the NATS server …`, `This process did not
+run for … ms`).
 - The `events` table keeps one open row per `dedup_key` under a per-key advisory lock, which also
   covers an instance that lost its pin while it was still finishing a position.
 
@@ -513,13 +541,15 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     vessel changes left to the active instance and resolved on activation, the collision tracker
     starting over, housekeeping only while active, the window of restored alerts in event time, the
     stored bands of a restored pair falling back when its alert is resolved without the pair being
-    followed),
-    `onRepeated` throttling (`last_seen_at`) and the localizable texts of alerts and resolutions.
+    followed), the re-assessment of a stopped vessel's stored state when its pipeline is deleted,
+    made private or changed while standing by (over the remaining pipelines, stored event time, no
+    alert), `onRepeated` throttling (`last_seen_at`) and the localizable texts of alerts and
+    resolutions.
   - `src/detectors/alert-text.spec.ts` — key format, every key documented in this README, metre
     params; `src/modules/encounters/dto/encounter.dto.spec.ts` — vessel identities, encounter text,
     predicted CPA positions, the `active` window; `encounters.service.spec.ts` — the `active`
-    cut-off on the collision detector's event clock (never ahead of the request time, kept by the
-    cursor); `src/domain/cpa.spec.ts` also covers `predictedCpaPositions`.
+    cut-off on the collision detector's event clock (never ahead of the request time, read for every
+    first page since each row carries `active`, kept by the cursor); `src/domain/cpa.spec.ts` also covers `predictedCpaPositions`.
   - `src/consumers/projection-rebuild.service.spec.ts` — a failed rebuild is logged without the
     bound values of the statement (`sanitizeError`).
   - `src/modules/vessel-states/safety-state.writer.spec.ts` — batching, heartbeat, retries,
@@ -536,7 +566,9 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
   - `test/safety.int.test.ts` — zones (GEO) and positions (AIS_POSITION) published to NATS → safety
     states on `SAFETY`, `alert.raised.v1` for EWS warning and danger and for a crossing encounter,
     no repeats while unchanged, resolutions in `events`, encounter history, REST queries and tenancy,
-    vessel identities, `nearestPipeline`, texts, `cpaPositions`, `active` and `bbox`.
+    vessel identities, `nearestPipeline`, texts, `cpaPositions`, `active` and `bbox`;
+    `X-Truncated` of `GET /safety/vessels` (`false` when complete, `true` with the highest MMSIs
+    left out, exposed to CORS).
   - `test/projections.int.test.ts` — projection rebuild from the compacted streams, tombstones,
     `DETECTORS` subset on its own durable.
   - `test/app.int.test.ts` — health, migrations, auth, OpenAPI, metrics.
@@ -549,7 +581,15 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     positions of other files): positions 10 min behind the wall clock stay active until the
     detector's clock passes the window; across a takeover (A stops, B follows the pair with a new
     encounter) only the newest encounter of the pair is active, the previous one is listed as
-    ended.
+    ended; each row's `active` flag follows the same rule without the filter.
+  - `test/ha-pause.int.test.ts` — kit 0.3.1: the active instance reaches NATS through a TCP proxy
+    whose link is **held**: it gives its role up (`contact_lost`) before the standby is active, the
+    standby raises each held position's alert once, and once the link is back the cut-off instance
+    handles none of the positions that reached it meanwhile; an instance lost within a 300 s
+    cooldown after resolving an occurrence: the next active instance announces the resolution at
+    once on activation, with the stored `resolution_event_id`, exactly once.
+  - `test/pipeline-change.int.test.ts` — a vessel in danger that stops reporting: its pipeline zone
+    is deleted, its state is re-assessed (safe, no pipeline) in `GET /safety/vessels[/:mmsi]`.
   - `test/resolutions.int.test.ts` — `ALERT_COOLDOWN_S=3` with the real runner: one
     `alert.resolved.v1` once the cooldown since the raise passed (not before), none when the
     condition returns within it (reopened, one open row).
@@ -593,8 +633,11 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
   `aisits_detector_alerts_total{detector,severity}`, `aisits_detector_errors_total{detector,hook}`
   (hooks include `onActivated`), `aisits_detector_skipped_total{detector,hook}`,
   `aisits_detector_positions_total{outcome}`, `aisits_detector_alert_resolutions_total{detector}`,
-  `aisits_detector_activations_total{outcome}` and `aisits_events_consumer_activations_total{consumer}`
-  (takeovers), and the domain metrics of this service:
+  `aisits_detector_activations_total{outcome}`, `aisits_events_consumer_activations_total{consumer}`
+  (takeovers) and `aisits_events_consumer_deactivations_total{consumer,reason}` (kit 0.3.1: alert
+  on `reason="contact_lost"` — cut off from NATS — and `reason="paused"` — the process did not run
+  for half the pin TTL; `unpinned` and `stopped` are takeovers and rollouts), and the domain metrics
+  of this service:
 
   | Metric                                                        | Meaning                                                    |
   | ------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -623,7 +666,14 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     and the activation retried.
   - _Inbox alerts stay open_: resolutions are announced after `ALERT_COOLDOWN_S` since the last
     raise (`aisits_detector_alert_resolutions_total`); notification must run contracts 0.4 (older
-    instances skip `alert.resolved.v1`).
+    instances skip `alert.resolved.v1`). Rows resolved but not announced:
+    `SELECT id, dedup_key, resolved_at FROM safety.events WHERE resolution_event_id IS NOT NULL AND
+resolution_announced_at IS NULL` — the next activation announces those of the last day.
+  - _`No contact with the NATS server … deactivating`_ / _`This process did not run for … ms`_:
+    the active instance was cut off from NATS or paused for half the pin TTL and gave its role up
+    (`aisits_events_consumer_deactivations_total{reason="contact_lost"|"paused"}`); a standby takes
+    over after the TTL, the instance comes back as a standby on its own. Check the network to NATS,
+    CPU throttling and event-loop stalls.
   - _Startup warnings_: NATS `max_payload` below 4 MiB (set `max_payload: 4MB` on the server) and,
     in production, the default `TRUSTED_PROXIES`.
   - _Slow feed_: `aisits_detector_duration_seconds{detector}` and `…_skipped_total`; give the slow
@@ -652,7 +702,13 @@ nearestPointOnLine(line, p))` in metres with Turf.js 7 (sphere R = 6 371 008.8 m
   vessels (spec §8.5; the legacy had a single public pipeline, so the parity is unchanged); the rule runs continuously server-side, persists events and raises alerts; a
   vessel without any pipeline zone is safe with `pipelineDistanceM = null`.
 - An open EWS occurrence is re-evaluated with the vessel's next position only: a vessel that stops
-  reporting while warned stays flagged (the conservative choice near a pipeline). Collision
+  reporting while warned stays flagged (the conservative choice near a pipeline) — unless its
+  pipeline zone is deleted, deactivated or becomes another organization's: the occurrence is then
+  resolved (`safety.ews.resolved_zone_*`) and the stored state is **re-assessed** from the vessel's
+  last position over the pipelines that still apply (`EwsDetector.onZoneChanged`, and on activation
+  for changes no active instance saw), with the stored part's event time, so `GET /safety/vessels`,
+  `/safety/stats` and `safety:states` no longer name the old pipeline. A re-assessment raises no
+  alert: should the vessel be in warning or danger of another pipeline, its next position raises it. Collision
   occurrences of pairs that stop reporting are resolved by the detector's 30 s tick once neither
   vessel was evaluated within `COLLISION_MAX_AGE_S`.
 - **Collision** is new in v2 (spec §15.8): no legacy counterpart.
@@ -660,10 +716,10 @@ nearestPointOnLine(line, p))` in metres with Turf.js 7 (sphere R = 6 371 008.8 m
 
 ## Known limitations
 
-- **Resolution announcements** wait for the end of `ALERT_COOLDOWN_S` since the last raise and
-  live in memory until then: a crash inside that window loses the `alert.resolved.v1` (the
-  resolution itself is stored in `events`), and the inbox alert then stays open until it is
-  resolved by hand or the condition is raised and ended again.
+- **Resolution announcements** wait for the end of `ALERT_COOLDOWN_S` since the last raise. After
+  a crash or a lost role within that window they are announced by the next active instance — only
+  once there is one: a single replica announces them when it is started again, and resolutions more
+  than a day old by then are not announced (resolve the inbox alert by hand).
 - **Active encounters** are inferred from the stored samples, per pair and on the collision
   detector's event clock: an encounter closed without a measurement (a vessel excluded or out of the
   search radius) still counts as active until its window (180 s by default) passed on that clock,
@@ -739,3 +795,8 @@ Sources:
 
 Conventional commits (commitlint), lint-staged on commit (Husky). CI runs format, lint, typecheck,
 unit and integration tests, build, the `openapi.json` freshness check and the image build.
+
+## License
+
+Private License ([LICENSE](LICENSE)); `package.json` declares `UNLICENSED`. Use and modification
+are restricted to authorized users only.

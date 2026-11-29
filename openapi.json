@@ -35,7 +35,7 @@
     },
     "/api/v2/safety/vessels": {
       "get": {
-        "description": "Initial state of the live map (spec §9): latest EWS status, collision risk and closest encounter per vessel, ordered by MMSI, at most `limit` vessels with a position since `since`, with the vessel’s fleet identity and the nearest pipeline’s code and name. Shared across tenants (spec §8.5), except the nearest pipeline when it is a zone private to another organization: `nearestPipelineZoneId`, `nearestPipeline` and `pipelineDistanceM` are then `null` (authority and super_admin see every zone).",
+        "description": "Initial state of the live map (spec §9): latest EWS status, collision risk and closest encounter per vessel, ordered by MMSI, at most `limit` vessels with a position since `since`, with the vessel’s fleet identity and the nearest pipeline’s code and name. When more states match than `limit`, those of the highest MMSIs are left out and the response carries `X-Truncated: true`: narrow `bbox`, `since` or the filters, or raise `limit` (≤ 10 000). Shared across tenants (spec §8.5), except the nearest pipeline when it is a zone private to another organization: `nearestPipelineZoneId`, `nearestPipeline` and `pipelineDistanceM` are then `null` (authority and super_admin see every zone).",
         "operationId": "VesselStatesController_list",
         "parameters": [
           {
@@ -92,6 +92,18 @@
         ],
         "responses": {
           "200": {
+            "headers": {
+              "X-Truncated": {
+                "description": "`true` when more vessel states matched than `limit` (those of the highest MMSIs were left out), else `false`",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true",
+                    "false"
+                  ]
+                }
+              }
+            },
             "description": "",
             "content": {
               "application/json": {
@@ -606,7 +618,7 @@
   "info": {
     "title": "AIS Maritime Intelligence — AIS ITS Safety Service",
     "description": "Navigational safety analytics (pipeline Early Warning System, collision risk CPA/TCPA) built on the Detector SDK",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "contact": {}
   },
   "tags": [
@@ -1470,6 +1482,10 @@
             "type": "number",
             "description": "Smallest CPA of the samples in the range, nm"
           },
+          "active": {
+            "type": "boolean",
+            "description": "Still in progress, by the rule of the `active` filter: the encounter holds the latest sample of its pair since the cut-off (`COLLISION_MAX_AGE_S` + `COLLISION_SAMPLE_INTERVAL_S` + 30 s before the collision detector’s event clock) and that sample is above `none`. The same cut-off for every page of a list."
+          },
           "history": {
             "description": "CPA/TCPA samples in the range, oldest first",
             "type": "array",
@@ -1516,6 +1532,7 @@
           "lastSampleAt",
           "peakRisk",
           "minCpaNm",
+          "active",
           "history",
           "messageKey",
           "messageParams"

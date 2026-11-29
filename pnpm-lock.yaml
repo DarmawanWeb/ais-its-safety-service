@@ -11,11 +11,11 @@ importers:
   .:
     dependencies:
       '@darmawanweb/ais-its-contracts':
-        specifier: ^0.4.0
-        version: 0.4.0
+        specifier: ^0.4.2
+        version: 0.4.2
       '@darmawanweb/ais-its-nest':
-        specifier: ^0.3.0
-        version: 0.3.0(b64fb0d2b0f8b8e4add69505341eb35b)
+        specifier: ^0.3.2
+        version: 0.3.2(b64fb0d2b0f8b8e4add69505341eb35b)
       '@nestjs/common':
         specifier: ^12.5.1
         version: 12.6.0(class-transformer@0.5.1)(class-validator@0.15.1)(reflect-metadata@0.2.2)(rxjs@7.8.2)
@@ -243,12 +243,12 @@ packages:
     resolution: {integrity: sha512-mHyyEL0eIEqJ6+aF24+AdZRo4bu4W5GdUiCiCx5X7kfDY51ye8GQJ264uOINObrRSKxtSRCOWPpl9hbOy4UzxQ==}
     engines: {node: '>=22'}
 
-  '@darmawanweb/ais-its-contracts@0.4.0':
-    resolution: {integrity: sha512-M2NfAlnGEo9m0IQqYmS4iPM0vl8nC12+yY4hzxh6LZI0aG0Lvm8V/sWg+sXmE/+rl6vB1fYXBkgdFhZcNejA9Q==}
+  '@darmawanweb/ais-its-contracts@0.4.2':
+    resolution: {integrity: sha512-MMdsT1pxkqxSv2lEZnMjnrKZew+WLA9rrrQWSXZzaI5Fo/+Q+kBJHon3qdWJvNbOn9jLk8+iRkHx8omw6NZxfA==}
     engines: {node: '>=22.12'}
 
-  '@darmawanweb/ais-its-nest@0.3.0':
-    resolution: {integrity: sha512-qYkvX16DVdZCoo/NLPk2rrlkZHke+VIkgHk2+rsRM1hP5VbPipheqrjRGEnwJkbsYcsisHmpb46vn3iFoG4hpw==}
+  '@darmawanweb/ais-its-nest@0.3.2':
+    resolution: {integrity: sha512-H31DVcxzXsNeWCeI2fLmCHT6ygAfq21ZiUJIyuBQ1ARO62AJBtJm7NBTBc61U6TVgPNzqX3ae7p35kHCv/WV3Q==}
     engines: {node: '>=22.12'}
     peerDependencies:
       '@nestjs/common': ^12.5.1
@@ -3809,14 +3809,14 @@ snapshots:
 
   '@conventional-changelog/template@1.4.1': {}
 
-  '@darmawanweb/ais-its-contracts@0.4.0':
+  '@darmawanweb/ais-its-contracts@0.4.2':
     dependencies:
       uuid: 14.0.3
       zod: 4.6.7
 
-  '@darmawanweb/ais-its-nest@0.3.0(b64fb0d2b0f8b8e4add69505341eb35b)':
+  '@darmawanweb/ais-its-nest@0.3.2(b64fb0d2b0f8b8e4add69505341eb35b)':
     dependencies:
-      '@darmawanweb/ais-its-contracts': 0.4.0
+      '@darmawanweb/ais-its-contracts': 0.4.2
       '@fastify/cookie': 11.1.5
       '@fastify/helmet': 13.2.0
       '@fastify/multipart': 10.1.9

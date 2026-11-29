@@ -115,6 +115,44 @@ describe('EncounterTracker', () => {
     expect(encounters.get('k')?.risk).toBe('high');
   });
 
+  // Regression (central e2e suite, scenario 7): two vessels passing each other,
+  // the second vessel's reports handled after the first's. The first vessel's
+  // report after the pass ended the pair; the second vessel's older report from
+  // before the pass opened a new encounter (and raised a new alert).
+  it('ignores evaluations older than the one that ended the pair', () => {
+    const encounters = tracker();
+    encounters.apply('k', 1, 2, 'high', measure(0, 0.03), 30_000);
+    expect(
+      encounters.apply('k', 1, 2, 'none', measure(280, 0.03, null), 30_000),
+    ).toMatchObject({ before: 'high', after: 'none' });
+    expect(encounters.isStale('k', at(260))).toBe(true);
+    expect(
+      encounters.apply('k', 1, 2, 'high', measure(260, 0.03, 0.2), 30_000),
+    ).toBeUndefined();
+    expect(encounters.get('k')).toBeUndefined();
+    // A newer evaluation opens a new encounter as before.
+    expect(
+      encounters.apply('k', 1, 2, 'high', measure(300, 0.03, 0.2), 30_000),
+    ).toMatchObject({ before: 'none', after: 'high' });
+    expect(encounters.isStale('k', at(300))).toBe(false);
+  });
+
+  it('applies the same rule to pairs closed without an evaluation, until forgotten', () => {
+    const encounters = tracker();
+    encounters.apply('k', 1, 2, 'medium', measure(100, 0.4), 30_000);
+    encounters.close('k');
+    expect(
+      encounters.apply('k', 1, 2, 'medium', measure(90, 0.4), 30_000),
+    ).toBeUndefined();
+    encounters.forgetEndedBefore(at(100));
+    expect(encounters.isStale('k', at(90))).toBe(true);
+    encounters.forgetEndedBefore(at(101));
+    expect(encounters.isStale('k', at(90))).toBe(false);
+    encounters.apply('k', 1, 2, 'medium', measure(110, 0.4), 30_000);
+    encounters.clear();
+    expect(encounters.isStale('k', at(0))).toBe(false);
+  });
+
   it('summarizes a vessel by its highest band, then the smallest CPA', () => {
     const encounters = tracker();
     encounters.apply('a', 1, 2, 'medium', measure(0, 0.45), 30_000);

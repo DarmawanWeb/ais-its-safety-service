@@ -392,6 +392,33 @@ describe('safety service end to end (NATS → detectors → SAFETY / ALERTS / ta
       expect(states.map((state) => state.mmsi)).toEqual(
         expect.arrayContaining([ANCHORED, CROSS_A, CROSS_B]),
       );
+      // Complete answers say so; a limit below the matches cuts the highest MMSIs.
+      expect(response.headers['x-truncated']).toBe('false');
+      const sorted = states.map((state) => state.mmsi);
+      const cut = await get(
+        `/api/v2/safety/vessels?bbox=${BBOX}&limit=${String(states.length - 1)}`,
+        viewerY,
+      );
+      expect(cut.headers['x-truncated']).toBe('true');
+      expect(cut.json<{ mmsi: number }[]>().map((state) => state.mmsi)).toEqual(
+        sorted.slice(0, -1),
+      );
+      const exact = await get(
+        `/api/v2/safety/vessels?bbox=${BBOX}&limit=${String(states.length)}`,
+        viewerY,
+      );
+      expect(exact.headers['x-truncated']).toBe('false');
+      const cors = await service.app.inject({
+        method: 'GET',
+        url: `/api/v2/safety/vessels?bbox=${BBOX}`,
+        headers: {
+          ...(await service.authorization(viewerY)),
+          origin: 'http://localhost:5173',
+        },
+      });
+      expect(
+        String(cors.headers['access-control-expose-headers']).split(/,\s*/),
+      ).toContain('X-Truncated');
       const anchored = await get(`/api/v2/safety/vessels/${ANCHORED}`, viewerY);
       expect(anchored.statusCode).toBe(200);
       expect(anchored.json()).toMatchObject({

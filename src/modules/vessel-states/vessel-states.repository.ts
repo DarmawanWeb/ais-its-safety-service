@@ -18,7 +18,17 @@ import {
   type Pool,
 } from '@darmawanweb/ais-its-nest/db';
 import { Injectable } from '@nestjs/common';
-import { and, asc, eq, gte, inArray, isNull, type SQL, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  type SQL,
+  sql,
+} from 'drizzle-orm';
 import * as z from 'zod';
 
 import * as schema from '../../db/schema.js';
@@ -34,6 +44,10 @@ import type {
   VesselStateRecord,
   VesselStateWindow,
 } from './vessel-state.js';
+import type {
+  SafetyStateLookup,
+  StoredPipelineState,
+} from './safety-state.sink.js';
 
 const { vesselState, vessels, zones } = schema;
 
@@ -162,7 +176,7 @@ WHERE s.mmsi = v.mmsi AND (s.published_at IS NULL OR s.published_at <= v.at)`;
 
 /** `vessel_state`: batched writes of the detectors' reports and the REST reads. */
 @Injectable()
-export class VesselStatesRepository {
+export class VesselStatesRepository implements SafetyStateLookup {
   constructor(
     @InjectPool() private readonly pool: Pool,
     @InjectDb() private readonly db: Database<typeof schema>,
@@ -217,6 +231,55 @@ export class VesselStatesRepository {
       resets.map((reset) => reset.evaluatedAt),
     ]);
     return result.rows.map(storedStateOf);
+  }
+
+  /**
+   * The stored states whose nearest pipeline is one of `zoneIds`, with
+   * their kinematics ({@link SafetyStateLookup}; the partial index
+   * `vessel_state_pipeline_idx` of migration 0004 finds them).
+   */
+  async pipelineStates(
+    zoneIds: readonly string[],
+  ): Promise<StoredPipelineState[]> {
+    if (zoneIds.length === 0) return [];
+    const rows = await this.db
+      .select({
+        mmsi: vesselState.mmsi,
+        time: vesselState.time,
+        lat: sql<number>`ST_Y(${vesselState.geom}::geometry)`,
+        lon: sql<number>`ST_X(${vesselState.geom}::geometry)`,
+        sog: vesselState.sog,
+        cog: vesselState.cog,
+        hdg: vesselState.hdg,
+        navstatus: vesselState.navstatus,
+        predNavstatus: vesselState.predNavstatus,
+        ewsEvaluatedAt: vesselState.ewsEvaluatedAt,
+      })
+      .from(vesselState)
+      .where(inArray(vesselState.nearestPipelineZoneId, [...zoneIds]));
+    return rows.map((row) => ({
+      mmsi: row.mmsi,
+      kinematics: {
+        time: row.time,
+        lat: row.lat,
+        lon: row.lon,
+        sog: row.sog,
+        cog: row.cog,
+        hdg: row.hdg,
+        navstatus: row.navstatus,
+        predictedNavstatus: row.predNavstatus === 1 ? 1 : 0,
+      },
+      ewsEvaluatedAt: row.ewsEvaluatedAt ?? row.time,
+    }));
+  }
+
+  /** The distinct nearest pipelines of the stored states ({@link SafetyStateLookup}). */
+  async pipelineZonesInUse(): Promise<string[]> {
+    const rows = await this.db
+      .selectDistinct({ zoneId: vesselState.nearestPipelineZoneId })
+      .from(vesselState)
+      .where(isNotNull(vesselState.nearestPipelineZoneId));
+    return rows.flatMap((row) => (row.zoneId === null ? [] : [row.zoneId]));
   }
 
   /** Stores the states just published (heartbeat and change detection). */
