@@ -4,6 +4,8 @@ import type {
   AlertResolution,
   AlertUpdate,
   OpenAlert,
+  PublishedResolution,
+  UnannouncedResolution,
 } from '@darmawanweb/ais-its-nest/analytics';
 import {
   type Database,
@@ -11,7 +13,7 @@ import {
   pointGeography,
 } from '@darmawanweb/ais-its-nest/db';
 import { Injectable } from '@nestjs/common';
-import { and, asc, eq, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 
 import * as schema from '../db/schema.js';
 import { supersededText } from './alert-text.js';
@@ -134,6 +136,9 @@ export class DetectorEventsRepository implements AlertPersistence {
           status: 'open',
           resolvedAt: null,
           resolution: null,
+          // The resolution is void: nothing is left to announce (K6).
+          resolutionEventId: null,
+          resolutionAnnouncedAt: null,
           ...seen,
         })
         .where(eq(events.id, alert.alertId));
@@ -162,8 +167,10 @@ export class DetectorEventsRepository implements AlertPersistence {
 
   /**
    * Marks the open row of the occurrence resolved (no-op when it is already
-   * resolved). The emitter then announces the end with `alert.resolved.v1`
-   * once the key's cooldown since its last raise is over.
+   * resolved) with the id of the `alert.resolved.v1` that will announce it.
+   * The emitter announces the end once the key's cooldown since its last
+   * raise is over; should this instance crash or lose its role before, the
+   * next active instance announces it from {@link loadUnannounced}.
    */
   async onResolved(resolution: AlertResolution): Promise<void> {
     await this.db
@@ -172,10 +179,68 @@ export class DetectorEventsRepository implements AlertPersistence {
         status: 'resolved',
         resolvedAt: resolution.resolvedAt,
         resolution: { ...resolution.data, reason: resolution.reason ?? null },
+        resolutionEventId: resolution.eventId ?? null,
+        resolutionAnnouncedAt: null,
       })
       .where(
         and(eq(events.id, resolution.alert.alertId), eq(events.status, 'open')),
       );
+  }
+
+  /**
+   * JetStream stored the `alert.resolved.v1` of a resolution: it is
+   * announced and {@link loadUnannounced} no longer returns it. Matches the
+   * event id, so a later resolution of a reopened row is not marked by the
+   * confirmation of an earlier one.
+   */
+  async onResolutionPublished(resolution: PublishedResolution): Promise<void> {
+    await this.db
+      .update(events)
+      .set({ resolutionAnnouncedAt: sql`now()` })
+      .where(
+        and(
+          eq(events.id, resolution.alertId),
+          eq(events.resolutionEventId, resolution.eventId),
+          isNull(events.resolutionAnnouncedAt),
+        ),
+      );
+  }
+
+  /**
+   * Resolutions of the last day recorded with an event id whose
+   * announcement was never confirmed (a crash or a lost role within the
+   * cooldown), mapped like {@link loadOpen}: the runner announces them at
+   * once, with their stored event id, when this instance becomes active.
+   * Consumers deduplicate by event id, so an announcement the crashed
+   * instance did make before it could confirm it is harmless.
+   */
+  async loadUnannounced(): Promise<readonly UnannouncedResolution[]> {
+    const rows = await this.db
+      .select()
+      .from(events)
+      .where(
+        and(
+          // The partial index events_unannounced_idx finds them.
+          isNotNull(events.resolutionEventId),
+          isNull(events.resolutionAnnouncedAt),
+          eq(events.status, 'resolved'),
+          gt(events.resolvedAt, sql`now() - interval '1 day'`),
+        ),
+      )
+      .orderBy(asc(events.resolvedAt));
+    return rows.flatMap((row) => {
+      if (row.resolutionEventId === null || row.resolvedAt === null) return [];
+      const { reason, ...data } = row.resolution ?? {};
+      return [
+        {
+          alert: openAlertOf(row),
+          resolvedAt: row.resolvedAt,
+          reason: typeof reason === 'string' ? reason : null,
+          data,
+          eventId: row.resolutionEventId,
+        },
+      ];
+    });
   }
 
   /**
@@ -191,28 +256,33 @@ export class DetectorEventsRepository implements AlertPersistence {
       .from(events)
       .where(eq(events.status, 'open'))
       .orderBy(asc(events.createdAt));
-    return rows.map((row) => ({
-      alertId: row.id,
-      dedupKey: row.dedupKey,
-      type: row.type,
-      mmsi: row.mmsi,
-      relatedMmsi: row.relatedMmsi,
-      zoneId: row.zoneId,
-      severity: row.currentSeverity,
-      publishedSeverity: row.severity,
-      openedAt: row.openedAt,
-      // The row is written right before the alert is published.
-      publishedAt: row.createdAt,
-      lastSeenAt: row.lastSeenAt,
-      // Event times of the occurrence (both columns store signal times).
-      firstOccurredAt: row.openedAt,
-      lastOccurredAt: row.lastSeenAt,
-      // Carried by the occurrence's alert.resolved.v1.
-      domain: row.domain,
-      methodId: row.methodId,
-      detector: row.detector,
-    }));
+    return rows.map(openAlertOf);
   }
+}
+
+/** An `events` row as the SDK's occurrence ({@link DetectorEventsRepository.loadOpen}). */
+function openAlertOf(row: typeof events.$inferSelect): OpenAlert {
+  return {
+    alertId: row.id,
+    dedupKey: row.dedupKey,
+    type: row.type,
+    mmsi: row.mmsi,
+    relatedMmsi: row.relatedMmsi,
+    zoneId: row.zoneId,
+    severity: row.currentSeverity,
+    publishedSeverity: row.severity,
+    openedAt: row.openedAt,
+    // The row is written right before the alert is published (the last published raise).
+    publishedAt: row.createdAt,
+    lastSeenAt: row.lastSeenAt,
+    // Event times of the occurrence (both columns store signal times).
+    firstOccurredAt: row.openedAt,
+    lastOccurredAt: row.lastSeenAt,
+    // Carried by the occurrence's alert.resolved.v1.
+    domain: row.domain,
+    methodId: row.methodId,
+    detector: row.detector,
+  };
 }
 
 /** `last_seen_at` moved forward to `at` (never back). */

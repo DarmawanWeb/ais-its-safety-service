@@ -14,7 +14,7 @@ import {
   type VesselPosition,
   type ZoneIndex,
 } from '@darmawanweb/ais-its-nest/analytics';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 
 import {
   assessEws,
@@ -25,8 +25,11 @@ import {
   pipelineAppliesTo,
   type PipelineProximity,
 } from '../../domain/ews.js';
+import type { VesselKinematics } from '../../domain/safety-state.js';
 import {
+  SAFETY_STATE_LOOKUP,
   SAFETY_STATE_SINK,
+  type SafetyStateLookup,
   type SafetyStateSink,
 } from '../../modules/vessel-states/safety-state.sink.js';
 import {
@@ -153,6 +156,9 @@ export class EwsDetector implements Detector<EwsConfig> {
 
   constructor(
     @Inject(SAFETY_STATE_SINK) private readonly states: SafetyStateSink,
+    @Optional()
+    @Inject(SAFETY_STATE_LOOKUP)
+    private readonly stored?: SafetyStateLookup,
   ) {}
 
   onPosition(
@@ -176,6 +182,14 @@ export class EwsDetector implements Detector<EwsConfig> {
       );
       if (end !== undefined) await this.resolveForZone(context, open, end);
     }
+    // States naming a pipeline that is gone, inactive or org-owned (it may
+    // have become private while no instance acted on it).
+    if (this.stored === undefined) return;
+    const changed = (await this.stored.pipelineZonesInUse()).filter((id) => {
+      const zone = context.zones.get(id);
+      return zone === undefined || !isEwsPipeline(zone) || zone.orgId !== null;
+    });
+    await this.reassessStates(context, changed);
   }
 
   /** Resolves the open alerts of a pipeline zone that was deleted, deactivated, is no longer a line or became another organization's. */
@@ -190,6 +204,64 @@ export class EwsDetector implements Detector<EwsConfig> {
       const end = zoneEndOf(zone, context.fleet.orgOf(open.mmsi) ?? null);
       if (end !== undefined) await this.resolveForZone(context, open, end);
     }
+    await this.reassessStates(context, [change.zone.id]);
+  }
+
+  /**
+   * Re-assesses the EWS part of the stored states that name one of
+   * `zoneIds` as their nearest pipeline, from the vessel's last known
+   * position (the newer of the stored kinematics and this instance's
+   * vessel state) over the pipelines that apply now, and reports it with
+   * the stored part's event time (the newest part wins on a tie), so that
+   * `GET /safety/vessels`, `/safety/stats` and `safety:states` stop naming a
+   * pipeline that was deleted, deactivated or made private for a vessel
+   * that reports nothing. The vessel's next position evaluates it as usual
+   * (and raises for another pipeline if it is in warning or danger there:
+   * a re-assessment raises nothing).
+   */
+  private async reassessStates(
+    context: DetectorContext<EwsConfig>,
+    zoneIds: readonly string[],
+  ): Promise<void> {
+    if (this.stored === undefined || zoneIds.length === 0) return;
+    const thresholds = ewsThresholds(context.config);
+    const states = await this.stored.pipelineStates(zoneIds);
+    for (const state of states) {
+      const live = context.vessels.get(state.mmsi);
+      const kinematics: VesselKinematics =
+        live !== undefined &&
+        live.time.getTime() > state.kinematics.time.getTime()
+          ? kinematicsOf(live)
+          : state.kinematics;
+      const nearest = nearestPipeline(
+        context.zones,
+        kinematics,
+        context.fleet.orgOf(state.mmsi) ?? null,
+      );
+      const assessment = assessEws(
+        nearest,
+        kinematics.predictedNavstatus,
+        thresholds,
+      );
+      const evaluatedAt = new Date(
+        Math.max(state.ewsEvaluatedAt.getTime(), kinematics.time.getTime()),
+      );
+      this.states.report({
+        mmsi: state.mmsi,
+        kinematics,
+        ews: {
+          ewsStatus: assessment.ewsStatus,
+          pipelineDistanceM: assessment.pipelineDistanceM,
+          nearestPipelineZoneId: assessment.nearestPipelineZoneId,
+          nearestPipelineOrgId: nearest?.zone.orgId ?? null,
+          evaluatedAt,
+        },
+      });
+    }
+    if (states.length > 0)
+      context.logger.log(
+        `Re-assessed the EWS state of ${String(states.length)} vessel(s) after a change of pipeline zone(s) ${zoneIds.join(', ')}`,
+      );
   }
 
   /** Resolves the open alerts on org-owned pipelines that no longer apply to a vessel that changed organization. */

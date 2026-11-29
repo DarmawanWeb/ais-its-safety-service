@@ -43,6 +43,7 @@ function record(overrides: Partial<EncounterRecord> = {}): EncounterRecord {
     startedAt: T,
     lastSampleAt: T,
     peakRisk: 'high',
+    active: true,
     minCpaNm: 0.084_9,
     history: [sample(10), sample(-1), sample(null)],
     ...overrides,

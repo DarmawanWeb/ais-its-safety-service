@@ -61,6 +61,12 @@ export interface EncounterRecord {
   readonly peakRisk: CollisionRisk;
   /** Smallest CPA of the samples in the range, nm. */
   readonly minCpaNm: number;
+  /**
+   * Still in progress: the rule of the `active` filter
+   * ({@link EncounterFilter.activity}) at the list's cut-off
+   * ({@link EncounterFilter.activeSince}).
+   */
+  readonly active: boolean;
   /** The samples in the range, oldest first. */
   readonly history: readonly EncounterHistorySample[];
 }
@@ -99,6 +105,11 @@ export interface EncounterFilter {
    */
   readonly activity?:
     { readonly active: boolean; readonly since: Date } | undefined;
+  /**
+   * Cut-off of every row's `active` flag (event time, the `since` of
+   * {@link activity} when that is given).
+   */
+  readonly activeSince: Date;
   /** Keyset position after which to continue. */
   readonly after?: EncounterPosition | undefined;
   readonly limit: number;

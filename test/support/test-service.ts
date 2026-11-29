@@ -14,6 +14,7 @@ import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { inject } from 'vitest';
 
 import { AppModule } from '../../src/app.module.js';
+import { SAFETY_CORS } from '../../src/cors.js';
 import { type Config, configSchema } from '../../src/config.js';
 import { OPENAPI } from '../../src/openapi.options.js';
 import { SERVICE } from '../../src/service.js';
@@ -70,6 +71,7 @@ export async function startTestService(
   const app = await buildTestApp(AppModule, {
     config,
     openapi: OPENAPI,
+    cors: SAFETY_CORS,
     overrides: [
       { provide: ACCESS_TOKEN_KEY_RESOLVER, useValue: jwt.keyResolver },
       { provide: DETECTOR_ENV, useValue: { ...options.detectorEnv } },

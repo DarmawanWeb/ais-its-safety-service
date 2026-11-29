@@ -6,7 +6,58 @@ All notable changes to `ais-its-safety-service` are documented in this file. The
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Upgrade to `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+patch K1–K9) with its optional resolution hooks (K6), and fixes of the central integration.
+**Rolling update from 0.2.0**: migration `0004_resolution_announcements` only adds nullable columns
+and partial indexes (no rewrite); 0.2.0 and 0.2.1 instances share the durables. Resolutions a
+0.2.0 instance records carry no event id and are not announced again after a crash (as before).
+
+### Added
+
+- **Resolutions a crash would lose** (kit 0.3.1 K6): `events.resolution_event_id` (the id of the
+  `alert.resolved.v1` the SDK assigned when the occurrence ended, stored by `onResolved`, cleared
+  when the occurrence reopens) and `resolution_announced_at` (`onResolutionPublished`, matched by
+  alert id and event id); `loadUnannounced` returns the resolved, unannounced rows of the last day.
+  An instance that crashes or loses its role within the alert cooldown no longer loses the
+  announcement: the next active instance announces it at once on activation, with the stored event
+  id (consumers deduplicate a second copy by that id); a re-raise afterwards opens a new
+  occurrence. Migration `0004_resolution_announcements` (columns and the partial index
+  `events_unannounced_idx`).
+- `GET /api/v2/safety/vessels` answers `X-Truncated: true|false` (`true` when more states matched
+  than `limit`; the highest MMSIs are left out), documented in `openapi.json` and exposed to
+  cross-origin browsers (`SAFETY_CORS`). The live map no longer has to guess from a full page
+  (central integration finding).
+- `EncounterDto.active` on every row of `GET /api/v2/safety/encounters`, computed with the rule of
+  the `active` filter (the pair's latest sample since the cut-off belongs to the encounter and is
+  above `none`) at the cut-off of the first page, which every page's cursor keeps. The collision
+  page no longer needs a second `active=true` request to label rows (central integration finding).
+
+### Changed
+
+- Dependencies: `@darmawanweb/ais-its-contracts` `^0.4.1` and `@darmawanweb/ais-its-nest`
+  `^0.3.1` (one copy of each). The exclusive `safety-positions` consumer gives its role up after
+  `pinContactTimeoutMs(DETECTOR_PINNED_TTL_MS)` (half the TTL) without server contact
+  (`contact_lost`) or after a pause of the process (`paused`): the detectors stop ticking at once,
+  positions buffered across the pause are handed back (and dropped as stale when they come back
+  after newer ones); metric `aisits_events_consumer_deactivations_total{consumer,reason}`. The NATS
+  drain at shutdown is bounded.
+- `GET /safety/encounters` reads the collision clock for every first page (one indexed `max()`),
+  not only with `active`.
+
 ### Fixed
+
+- EWS: when an organization's pipeline zone was deleted, deactivated or made private, its open
+  alerts were resolved but the stored state of a vessel that stopped reporting kept
+  `ewsStatus` 0 (danger) and the deleted zone as `nearestPipelineZoneId` until the vessel reported
+  again (`GET /safety/vessels`, `/safety/stats` and the authority dashboard counted it). The EWS
+  detector now re-assesses the stored states that name the changed pipeline (on the zone change on
+  the active instance, and on activation for changes no active instance saw) from the vessel's last
+  position over the pipelines that still apply, with the stored part's event time, and reports the
+  result through the state writer (`vessel_state`, `safety:states`); partial index
+  `vessel_state_pipeline_idx`. A re-assessment raises no alert (the vessel's next position does).
+  Regression tests in `ews.detector.spec.ts` and `test/pipeline-change.int.test.ts`.
 
 - Collision: a pair ended by one vessel's newer report (the vessels passed, `alert.resolved.v1`)
   was opened again by the other vessel's older report handled after it — positions of different
@@ -16,6 +67,14 @@ All notable changes to `ais-its-safety-service` are documented in this file. The
   and ignores older evaluations, as it already did for tracked pairs (found by the central
   end-to-end suite; regression tests in `collision.detector.spec.ts` and
   `encounter-tracker.spec.ts`).
+
+### Verified
+
+- HA (`test/ha-pause.int.test.ts`): an active instance behind a held link to NATS gives its role up
+  before the standby is active (no tick, no duplicate alert), and none of the positions that reached
+  it meanwhile is handled there once the link is back; after an instance is lost within the
+  cooldown, the next active instance announces the resolution once on activation with the stored
+  event id.
 
 ## [0.2.0] - 2026-11-22
 
@@ -188,6 +247,7 @@ web app's backend gaps, and the hardening after the 0.1.0 review. **Deploy after
 - Unit tests with the `DetectorTestHarness`; integration tests end to end against TimescaleDB /
   PostGIS and NATS containers.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-safety-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-safety-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-safety-service/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/DarmawanWeb/ais-its-safety-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-safety-service/releases/tag/v0.1.0

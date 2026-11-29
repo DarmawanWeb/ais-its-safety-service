@@ -112,6 +112,9 @@ export const vesselState = serviceSchema.table(
     pg
       .index('vessel_state_collision_evaluated_idx')
       .on(table.collisionEvaluatedAt),
+    // Partial (`nearest_pipeline_zone_id IS NOT NULL`, migration 0004): the
+    // states of a changed pipeline zone (EWS re-assessment).
+    pg.index('vessel_state_pipeline_idx').on(table.nearestPipelineZoneId),
   ],
 );
 
@@ -151,6 +154,10 @@ export const events = serviceSchema.table(
     lastSeenAt: timestamptz('last_seen_at').notNull(),
     resolvedAt: timestamptz('resolved_at'),
     resolution: pg.jsonb('resolution').$type<Record<string, unknown>>(),
+    /** Id of the `alert.resolved.v1` announcing the resolution (migration 0004, K6). */
+    resolutionEventId: pg.uuid('resolution_event_id'),
+    /** When JetStream stored that event; `null` while not confirmed. */
+    resolutionAnnouncedAt: timestamptz('resolution_announced_at'),
     createdAt: timestamptz('created_at').notNull().defaultNow(),
   },
   (table) => [
@@ -160,6 +167,7 @@ export const events = serviceSchema.table(
     pg.index('events_time_id_idx').on(table.time, table.id),
     pg.index('events_mmsi_time_idx').on(table.mmsi, table.time),
     pg.index('events_open_time_idx').on(table.time, table.id),
+    pg.index('events_unannounced_idx').on(table.resolvedAt),
   ],
 );
 

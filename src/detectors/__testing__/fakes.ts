@@ -9,7 +9,11 @@ import type {
   EncounterSample,
   EncounterSink,
 } from '../../modules/encounters/encounter.js';
-import type { SafetyStateSink } from '../../modules/vessel-states/safety-state.sink.js';
+import type {
+  SafetyStateLookup,
+  SafetyStateSink,
+  StoredPipelineState,
+} from '../../modules/vessel-states/safety-state.sink.js';
 
 /** Records the detectors' state reports and collision resets (unit tests). */
 export class RecordingStateSink implements SafetyStateSink {
@@ -32,6 +36,68 @@ export class RecordingStateSink implements SafetyStateSink {
   /** Reports of a vessel. */
   of(mmsi: number): SafetyStateReport[] {
     return this.reports.filter((report) => report.mmsi === mmsi);
+  }
+}
+
+/**
+ * The stored states as the writer would keep them from a sink's reports
+ * (the newest EWS part of each vessel, ties to the later report), read like
+ * `vessel_state` by the EWS re-assessment (unit tests).
+ */
+export class StoredStatesFake implements SafetyStateLookup {
+  constructor(private readonly sink: RecordingStateSink) {}
+
+  private latest(): StoredPipelineState[] {
+    const byMmsi = new Map<
+      number,
+      { state: StoredPipelineState; zoneId: string | null }
+    >();
+    for (const report of this.sink.reports) {
+      if (report.ews === undefined) continue;
+      const stored = byMmsi.get(report.mmsi);
+      if (
+        stored !== undefined &&
+        stored.state.ewsEvaluatedAt.getTime() > report.ews.evaluatedAt.getTime()
+      )
+        continue;
+      byMmsi.set(report.mmsi, {
+        state: {
+          mmsi: report.mmsi,
+          kinematics: report.kinematics,
+          ewsEvaluatedAt: report.ews.evaluatedAt,
+        },
+        zoneId: report.ews.nearestPipelineZoneId,
+      });
+    }
+    this.zones = new Map(
+      [...byMmsi.values()].map(({ state, zoneId }) => [state.mmsi, zoneId]),
+    );
+    return [...byMmsi.values()].map(({ state }) => state);
+  }
+
+  private zones = new Map<number, string | null>();
+
+  pipelineStates(
+    zoneIds: readonly string[],
+  ): Promise<readonly StoredPipelineState[]> {
+    const states = this.latest();
+    return Promise.resolve(
+      states.filter((state) => {
+        const zoneId = this.zones.get(state.mmsi);
+        return (
+          zoneId !== undefined && zoneId !== null && zoneIds.includes(zoneId)
+        );
+      }),
+    );
+  }
+
+  pipelineZonesInUse(): Promise<readonly string[]> {
+    this.latest();
+    return Promise.resolve([
+      ...new Set(
+        [...this.zones.values()].filter((id): id is string => id !== null),
+      ),
+    ]);
   }
 }
 

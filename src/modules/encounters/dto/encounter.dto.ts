@@ -195,6 +195,12 @@ export class EncounterDto {
   readonly minCpaNm: number;
 
   @ApiProperty({
+    description:
+      'Still in progress, by the rule of the `active` filter: the encounter holds the latest sample of its pair since the cut-off (`COLLISION_MAX_AGE_S` + `COLLISION_SAMPLE_INTERVAL_S` + 30 s before the collision detector’s event clock) and that sample is above `none`. The same cut-off for every page of a list.',
+  })
+  readonly active: boolean;
+
+  @ApiProperty({
     type: [EncounterSampleDto],
     description: 'CPA/TCPA samples in the range, oldest first',
   })
@@ -234,6 +240,7 @@ export class EncounterDto {
     this.lastSampleAt = record.lastSampleAt.toISOString();
     this.peakRisk = record.peakRisk;
     this.minCpaNm = record.minCpaNm;
+    this.active = record.active;
     this.history = record.history.map(
       (sample) => new EncounterSampleDto(sample),
     );

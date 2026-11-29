@@ -22,7 +22,7 @@ import { EncountersRepository } from './encounters.repository.js';
 
 /**
  * Cursor of the encounters list: the last encounter returned and the time
- * window of the first page (and its `active` cut-off), so that every page
+ * window of the first page and its `active` cut-off, so that every page
  * reads the same window (`to` defaults to the request time and the event
  * clock moves on, both would otherwise move between pages).
  */
@@ -76,12 +76,12 @@ export class EncountersService {
             now,
           })
         : { from: new Date(after.from), to: new Date(after.to) };
+    // Every row carries `active`: the cut-off is read for every first page
+    // and kept for the following ones (cursors of 0.2.0 may lack it).
     const activeSince =
-      query.active === undefined
-        ? undefined
-        : after?.activeSince === undefined
-          ? await this.activeCutoff(now)
-          : new Date(after.activeSince);
+      after?.activeSince === undefined
+        ? await this.activeCutoff(now)
+        : new Date(after.activeSince);
     const rows = await this.encounters.list(
       {
         from,
@@ -91,9 +91,10 @@ export class EncountersService {
         encounterId: query.encounterId,
         bbox: bboxOf(query),
         activity:
-          query.active === undefined || activeSince === undefined
+          query.active === undefined
             ? undefined
             : { active: query.active, since: activeSince },
+        activeSince,
         after:
           after === undefined ? undefined : { encounterId: after.encounterId },
         limit: query.limit + 1,
@@ -104,9 +105,7 @@ export class EncountersService {
       encounterId: row.encounterId,
       from: from.toISOString(),
       to: to.toISOString(),
-      ...(activeSince === undefined
-        ? {}
-        : { activeSince: activeSince.toISOString() }),
+      activeSince: activeSince.toISOString(),
     }));
   }
 
