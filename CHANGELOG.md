@@ -6,6 +6,18 @@ All notable changes to `ais-its-safety-service` are documented in this file. The
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests only, no change of the service: `test/stats.int.test.ts` failed intermittently in CI
+  (`ewsStatus` 3 instead of 1 for 525990004). It seeded that vessel's EWS warning with a random,
+  unknown pipeline zone id and no fleet entry: a state the detector cannot produce. When the
+  instance activated after the seeding (its first position, from the backlog of the files run
+  before), the EWS detector re-assessed that state, as it does for states naming an org-owned or
+  unknown pipeline since 0.2.1, and stored it as safe. The file now publishes organization X's
+  pipeline zone and vessel and seeds the state the detector computes. It also waits for the
+  activation and its re-assessments before the tests read, and checks the expected counts for
+  every reader and the owner's view of the zone.
+
 ## [0.2.1] - 2026-11-29
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
