@@ -244,11 +244,11 @@ packages:
     engines: {node: '>=22'}
 
   '@darmawanweb/ais-its-contracts@0.4.2':
-    resolution: {integrity: sha512-MMdsT1pxkqxSv2lEZnMjnrKZew+WLA9rrrQWSXZzaI5Fo/+Q+kBJHon3qdWJvNbOn9jLk8+iRkHx8omw6NZxfA==}
+    resolution: {integrity: sha512-MMdsT1pxkqxSv2lEZnMjnrKZew+WLA9rrrQWSXZzaI5Fo/+Q+kBJHon3qdWJvNbOn9jLk8+iRkHx8omw6NZxfA==, tarball: https://npm.pkg.github.com/download/@darmawanweb/ais-its-contracts/0.4.2/ff7d4ab9648450a9d890542b6889389d2ca23cf5}
     engines: {node: '>=22.12'}
 
   '@darmawanweb/ais-its-nest@0.3.2':
-    resolution: {integrity: sha512-H31DVcxzXsNeWCeI2fLmCHT6ygAfq21ZiUJIyuBQ1ARO62AJBtJm7NBTBc61U6TVgPNzqX3ae7p35kHCv/WV3Q==}
+    resolution: {integrity: sha512-H31DVcxzXsNeWCeI2fLmCHT6ygAfq21ZiUJIyuBQ1ARO62AJBtJm7NBTBc61U6TVgPNzqX3ae7p35kHCv/WV3Q==, tarball: https://npm.pkg.github.com/download/@darmawanweb/ais-its-nest/0.3.2/f7400cd862309dc835d8d761cbf8d072a0f419f3}
     engines: {node: '>=22.12'}
     peerDependencies:
       '@nestjs/common': ^12.5.1
