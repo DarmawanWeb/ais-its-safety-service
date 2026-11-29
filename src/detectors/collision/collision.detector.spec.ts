@@ -134,6 +134,51 @@ describe('CollisionDetector', () => {
     ).toBe(1);
   });
 
+  // Regression (central e2e suite, scenario 7): vessels are handled
+  // concurrently, so a backlog can deliver one vessel's reports ahead of the
+  // other's. A's report after the crossing ended the pair; B's older reports
+  // from before it opened a second encounter and raised a second alert.
+  it("does not reopen a pair from a vessel's older reports after its partner's newer report ended it", async () => {
+    const { harness, encounters } = setup();
+    const a = (minutes: number) =>
+      harness.position({
+        mmsi: A,
+        ...place(0, minutes / 5),
+        sog: 12,
+        cog: 0,
+        time: after(minutes * 60),
+        ...underWay,
+      });
+    const b = (minutes: number) =>
+      harness.position({
+        mmsi: B,
+        ...place(2 - minutes / 5, 2),
+        sog: 12,
+        cog: 270,
+        time: after(minutes * 60 + 1),
+        ...underWay,
+      });
+    // Together until 9 min (high), then A runs a minute ahead, past the
+    // crossing at 10 min (within COLLISION_MAX_AGE_S of B's reports).
+    for (let minutes = 0; minutes <= 9; minutes += 0.5) {
+      await a(minutes);
+      await b(minutes);
+    }
+    await a(9.5);
+    await a(10.5);
+    // B's lagging reports: 9.5 min is still before the crossing.
+    for (let minutes = 9.5; minutes <= 12.5; minutes += 0.5) await b(minutes);
+    for (let minutes = 11; minutes <= 12.5; minutes += 0.5) await a(minutes);
+
+    expect(
+      harness.alertsOf('collision').map((alert) => alert.severity),
+    ).toEqual(['warning', 'critical']);
+    expect(harness.resolutions).toHaveLength(1);
+    expect(
+      new Set(encounters.samples.map((sample) => sample.encounterId)).size,
+    ).toBe(1);
+  });
+
   it.each([
     ['predicted at anchor', { predictedNavstatus: 1 as const }],
     ['moored', { navstatus: 5 }],
@@ -322,6 +367,113 @@ describe('CollisionDetector', () => {
     expect(harness.services.alerts.get(KEY)?.alertId).toBe(
       '0195f3c4-0000-7000-8000-0000000000c2',
     );
+  });
+
+  it('falls back the stored bands of a restored pair it never evaluates again, except for vessels it follows', async () => {
+    const { harness, states } = setup();
+    // The previous active instance raised A–X; X never reports to this one.
+    const X = 525_000_003;
+    const orphan = `collision:${A}:${X}`;
+    harness.services.alerts.restore([
+      {
+        alertId: '0195f3c4-0000-7000-8000-0000000000c3',
+        dedupKey: orphan,
+        type: 'collision',
+        mmsi: A,
+        relatedMmsi: X,
+        zoneId: null,
+        severity: 'critical',
+        publishedSeverity: 'critical',
+        openedAt: after(-660),
+        publishedAt: after(-660),
+        lastSeenAt: after(-600),
+        firstOccurredAt: after(-660),
+        lastOccurredAt: after(-600),
+        detector: 'collision',
+      },
+    ]);
+    await harness.activate();
+    const far = { sog: 8, cog: 0, ...underWay };
+    await harness.position({
+      mmsi: 525_000_099,
+      ...place(50, 50),
+      ...far,
+      time: after(0),
+    });
+    await harness.tick();
+    // Within the window of the active period the pair may still report.
+    expect(harness.resolutions).toEqual([]);
+    expect(states.resets).toEqual([]);
+
+    // A crosses B at medium risk (followed here); X stays silent.
+    await crossing(harness, 2);
+    await harness.tick();
+    expect(harness.resolutions).toEqual([
+      expect.objectContaining({ reason: 'pair no longer evaluated' }),
+    ]);
+    expect(harness.services.alerts.isOpen(orphan)).toBe(false);
+    // A's band is this instance's (medium, reported); X falls back.
+    expect(states.resets).toEqual([{ mmsi: X, evaluatedAt: after(121) }]);
+    expect(states.last(A)?.collision?.collisionRisk).toBe('medium');
+
+    // A later report of X wins over the reset, even with an older AIS time.
+    await harness.position({
+      mmsi: X,
+      ...place(30, 30),
+      ...far,
+      time: after(100),
+    });
+    expect(states.last(X)?.collision).toEqual({
+      collisionRisk: 'none',
+      closestEncounter: null,
+      evaluatedAt: after(121),
+    });
+  });
+
+  it('falls back the neighbour of a restored pair evaluated without risk', async () => {
+    const { harness, states } = setup();
+    harness.services.alerts.restore([
+      {
+        alertId: '0195f3c4-0000-7000-8000-0000000000c4',
+        dedupKey: KEY,
+        type: 'collision',
+        mmsi: A,
+        relatedMmsi: B,
+        zoneId: null,
+        severity: 'warning',
+        publishedSeverity: 'warning',
+        openedAt: after(-90),
+        publishedAt: after(-90),
+        lastSeenAt: after(-30),
+        firstOccurredAt: after(-90),
+        lastOccurredAt: after(-30),
+        detector: 'collision',
+      },
+    ]);
+    await harness.activate();
+    // Diverging: A sails north, B east from 2 nm east of A.
+    await harness.position({
+      mmsi: A,
+      ...place(0, 0),
+      sog: 12,
+      cog: 0,
+      time: after(0),
+      ...underWay,
+    });
+    await harness.position({
+      mmsi: B,
+      ...place(2, 0),
+      sog: 12,
+      cog: 90,
+      time: after(1),
+      ...underWay,
+    });
+    expect(harness.resolutions).toEqual([
+      expect.objectContaining({ reason: 'no collision risk' }),
+    ]);
+    // B, the evaluated vessel, is reported; A, its neighbour, falls back.
+    expect(states.resets).toEqual([{ mmsi: A, evaluatedAt: after(1) }]);
+    expect(states.last(B)?.collision?.collisionRisk).toBe('none');
   });
 
   it('starts over after a takeover: new encounter, alert kept open without a new publication', async () => {

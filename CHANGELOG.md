@@ -6,6 +6,17 @@ All notable changes to `ais-its-safety-service` are documented in this file. The
 
 ## [Unreleased]
 
+### Fixed
+
+- Collision: a pair ended by one vessel's newer report (the vessels passed, `alert.resolved.v1`)
+  was opened again by the other vessel's older report handled after it — positions of different
+  vessels are evaluated concurrently, so a backlog delivers one vessel ahead of the other — and
+  raised a second alert and encounter for the same passage. The encounter tracker now keeps the
+  event time of each ended pair's last evaluation (for twice `COLLISION_MAX_AGE_S` of event time)
+  and ignores older evaluations, as it already did for tracked pairs (found by the central
+  end-to-end suite; regression tests in `collision.detector.spec.ts` and
+  `encounter-tracker.spec.ts`).
+
 ## [0.2.0] - 2026-11-22
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the local
@@ -61,10 +72,12 @@ web app's backend gaps, and the hardening after the 0.1.0 review. **Deploy after
   behind the wall clock (`test/encounters.int.test.ts`), harness tests for resolution events,
   activation and standby, `onRepeated`, texts, CPA positions and active encounters, the sanitized
   log of a failed projection rebuild; `GET /safety/stats` over seeded states (window, the same
-  counts as the filtered list, every role, validation, the plan on the partial index:
-  `test/stats.int.test.ts`). `test/encounters.int.test.ts` starts from an empty `AIS_POSITION`
-  stream: its new durable replayed the positions of the files that ran before, which moved the
-  global event clocks ahead of its lagging AIS time in some file orders.
+  counts as the filtered list, the five roles with `safety:read`, validation, the plan on the
+  partial index: `test/stats.int.test.ts`); a pair at risk across a takeover that never reports
+  again (`test/takeover-states.int.test.ts`), the collision resets of the writer and the detector.
+  `test/encounters.int.test.ts` starts from an empty `AIS_POSITION` stream: its new durable
+  replayed the positions of the files that ran before, which moved the global event clocks ahead
+  of its lagging AIS time in some file orders.
 
 ### Changed
 
@@ -126,6 +139,19 @@ web app's backend gaps, and the hardening after the 0.1.0 review. **Deploy after
   sets `resolved_at` only.
 - Encounter pages skipped an active encounter that got a new sample between two page requests
   (keyset on its moving latest sample time).
+- Collision bands outlived a takeover or restart: the new active instance resolved the restored
+  alert of a pair that never reported again (`pair no longer evaluated`) but left the stored band of
+  both vessels (`high` / `medium`, in `GET /safety/vessels`, on `SAFETY` and counted by
+  `GET /safety/stats` for as long as their last position stayed inside `since`). Ending the alert
+  of a pair it does not follow (that resolution, or a restored pair evaluated without risk) now
+  resets the band of each vessel of the pair it follows no other pair of: `SafetyStateSink`
+  `resetCollision` (merged with the vessel's pending report, newest part wins; otherwise one
+  guarded `UPDATE` per batch that leaves a newer stored part alone), published on `SAFETY` like any
+  change.
+- `since` of `GET /safety/vessels` (and `GET /safety/stats`) answered `500 INTERNAL_ERROR` for
+  ISO-8601 forms that `Date` cannot read (week and ordinal dates, the basic format, hour-only or
+  colon-less times, comma fractions, signed years): they are now refused with
+  `400 VALIDATION_FAILED` (`code: 'isIso8601'`) like other malformed values.
 
 ## [0.1.0] - 2026-11-21
 

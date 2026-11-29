@@ -23,6 +23,7 @@ import * as z from 'zod';
 
 import * as schema from '../../db/schema.js';
 import {
+  type CollisionReset,
   hidePipeline,
   type SafetyStateReport,
   safetyStateMethodIds,
@@ -71,6 +72,11 @@ const newerPosition = 'EXCLUDED.time > s.time';
 const pick = (column: string, condition: string): string =>
   `${column} = CASE WHEN ${condition} THEN EXCLUDED.${column} ELSE s.${column} END`;
 
+/** What the writes return of a stored row ({@link ReturnedRowSchema}). */
+const RETURNED_COLUMNS = `s.mmsi, s.evaluated_at, s.ews_status, s.pipeline_dist_m, s.nearest_pipeline_zone_id,
+  s.nearest_pipeline_org_id, s.ews_evaluated_at, s.collision_risk, s.closest_encounter, s.collision_evaluated_at,
+  s.published_state`;
+
 /**
  * Batched upsert of detector reports. Each report carries the latest
  * kinematics and optionally the EWS and/or collision part; every part only
@@ -107,9 +113,27 @@ ON CONFLICT (mmsi) DO UPDATE SET
   collision_evaluated_at = GREATEST(s.collision_evaluated_at, EXCLUDED.collision_evaluated_at),
   evaluated_at = GREATEST(s.evaluated_at, EXCLUDED.evaluated_at),
   updated_at = now()
-RETURNING s.mmsi, s.evaluated_at, s.ews_status, s.pipeline_dist_m, s.nearest_pipeline_zone_id,
-  s.nearest_pipeline_org_id, s.ews_evaluated_at, s.collision_risk, s.closest_encounter, s.collision_evaluated_at,
-  s.published_state`;
+RETURNING ${RETURNED_COLUMNS}`;
+
+/**
+ * Batched {@link CollisionReset}s: the collision part falls back to `none`
+ * without a closest encounter where the stored part is not newer than the
+ * reset (the upsert's rule: the newest part wins) and not already `none`.
+ * Only existing rows change (a reset carries no kinematics); the changed
+ * rows are returned like the upsert's, to be published.
+ */
+const RESET_COLLISION_SQL = `
+UPDATE vessel_state AS s SET
+  collision_risk = 'none',
+  closest_encounter = NULL,
+  collision_evaluated_at = r.at,
+  evaluated_at = GREATEST(s.evaluated_at, r.at),
+  updated_at = now()
+FROM unnest($1::integer[], $2::timestamptz[]) AS r(mmsi, at)
+WHERE s.mmsi = r.mmsi
+  AND (s.collision_risk <> 'none' OR s.closest_encounter IS NOT NULL)
+  AND (s.collision_evaluated_at IS NULL OR s.collision_evaluated_at <= r.at)
+RETURNING ${RETURNED_COLUMNS}`;
 
 /** The alerting EWS codes as SQL literals. */
 const DANGER = sql.raw(String(EWS_STATUS.DANGER));
@@ -175,31 +199,24 @@ export class VesselStatesRepository {
       column((r) => r.collision?.evaluatedAt ?? null),
       column((r) => r.ews?.nearestPipelineOrgId ?? null),
     ]);
-    return result.rows.map((raw) => {
-      const row = ReturnedRowSchema.parse(raw);
-      const published = SafetyVesselStateV1Schema.safeParse(
-        row.published_state,
-      );
-      const state: SafetyVesselStateV1 = {
-        mmsi: row.mmsi,
-        time: row.evaluated_at.toISOString(),
-        ewsStatus: row.ews_status,
-        pipelineDistanceM: row.pipeline_dist_m,
-        nearestPipelineZoneId: row.nearest_pipeline_zone_id,
-        collisionRisk: row.collision_risk,
-        closestEncounter: row.closest_encounter,
-        methodIds: safetyStateMethodIds({
-          ews: row.ews_evaluated_at !== null,
-          collision: row.collision_evaluated_at !== null,
-        }),
-      };
-      return {
-        // SAFETY is shared with every tenant: org-owned pipelines stay private (spec §8.5).
-        state:
-          row.nearest_pipeline_org_id === null ? state : hidePipeline(state),
-        published: published.success ? published.data : null,
-      };
-    });
+    return result.rows.map(storedStateOf);
+  }
+
+  /**
+   * Applies collision resets (one per vessel, see {@link CollisionReset}) and
+   * returns the states they changed with their last publication; a vessel
+   * whose stored collision part is newer, already `none`, or that has no
+   * stored state is left alone.
+   */
+  async resetCollision(
+    resets: readonly CollisionReset[],
+  ): Promise<StoredSafetyState[]> {
+    if (resets.length === 0) return [];
+    const result = await this.pool.query(RESET_COLLISION_SQL, [
+      resets.map((reset) => reset.mmsi),
+      resets.map((reset) => reset.evaluatedAt),
+    ]);
+    return result.rows.map(storedStateOf);
   }
 
   /** Stores the states just published (heartbeat and change detection). */
@@ -308,6 +325,30 @@ export class VesselStatesRepository {
         .$dynamic()
     );
   }
+}
+
+/** A row returned by a write, as `SAFETY` carries it, with its last publication. */
+function storedStateOf(raw: unknown): StoredSafetyState {
+  const row = ReturnedRowSchema.parse(raw);
+  const published = SafetyVesselStateV1Schema.safeParse(row.published_state);
+  const state: SafetyVesselStateV1 = {
+    mmsi: row.mmsi,
+    time: row.evaluated_at.toISOString(),
+    ewsStatus: row.ews_status,
+    pipelineDistanceM: row.pipeline_dist_m,
+    nearestPipelineZoneId: row.nearest_pipeline_zone_id,
+    collisionRisk: row.collision_risk,
+    closestEncounter: row.closest_encounter,
+    methodIds: safetyStateMethodIds({
+      ews: row.ews_evaluated_at !== null,
+      collision: row.collision_evaluated_at !== null,
+    }),
+  };
+  return {
+    // SAFETY is shared with every tenant: org-owned pipelines stay private (spec §8.5).
+    state: row.nearest_pipeline_org_id === null ? state : hidePipeline(state),
+    published: published.success ? published.data : null,
+  };
 }
 
 /** Conditions of a {@link VesselStateWindow}: the same vessels for the list and the counts. */

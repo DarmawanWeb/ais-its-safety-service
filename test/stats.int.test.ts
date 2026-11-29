@@ -162,10 +162,12 @@ describe('GET /safety/stats (counts of the vessels at risk)', () => {
   });
 
   it('gives every reader with safety:read the same counts (states are shared, spec §8.5)', async () => {
+    // The five roles with safety:read (spec §8.4), in and outside organization X.
     const readers = [
       { roles: ['viewer'], orgId: ORG_X },
       { roles: ['viewer'], orgId: ORG_Y },
       { roles: ['fleet_manager'], orgId: newId() },
+      { roles: ['org_admin'], orgId: ORG_Y },
       { roles: ['authority'], orgId: newId() },
       { roles: ['super_admin'], orgId: null },
       { roles: ['viewer'], orgId: null },
@@ -187,14 +189,9 @@ describe('GET /safety/stats (counts of the vessels at risk)', () => {
   });
 
   it('validates the query like GET /safety/vessels and requires safety:read', async () => {
-    for (const [query, field] of [
-      ['bbox=97.4,5.4,97.6', 'bbox'],
-      ['since=yesterday', 'since'],
-      ['limit=10', 'limit'],
-      ['ewsStatus=0', 'ewsStatus'],
-    ] as const) {
-      const response = await get(`/api/v2/safety/stats?${query}`);
-      expect(response.statusCode, query).toBe(400);
+    const refused = async (url: string, field: string) => {
+      const response = await get(url);
+      expect(response.statusCode, url).toBe(400);
       expect(response.headers['content-type']).toContain(
         'application/problem+json',
       );
@@ -204,7 +201,28 @@ describe('GET /safety/stats (counts of the vessels at risk)', () => {
           expect.objectContaining({ field }),
         ]) as unknown,
       });
-    }
+    };
+    for (const [query, field] of [
+      ['bbox=97.4,5.4,97.6', 'bbox'],
+      ['since=yesterday', 'since'],
+      ['limit=10', 'limit'],
+      ['ewsStatus=0', 'ewsStatus'],
+    ] as const)
+      await refused(`/api/v2/safety/stats?${query}`, field);
+    // ISO-8601 forms that Date cannot read (hour only, week date, basic
+    // format, comma fraction, signed year): 400 on both routes, never 500.
+    for (const since of [
+      '2026-11-23T10',
+      '2026-W48',
+      '20261122',
+      '2026-11-23T10:00:00,5Z',
+      '-2026-11-22T00:00:00Z',
+    ])
+      for (const route of ['stats', 'vessels'])
+        await refused(
+          `/api/v2/safety/${route}?since=${encodeURIComponent(since)}`,
+          'since',
+        );
     expect(
       (await service.app.inject({ method: 'GET', url: '/api/v2/safety/stats' }))
         .statusCode,

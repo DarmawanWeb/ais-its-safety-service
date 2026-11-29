@@ -115,7 +115,9 @@ are published, consumers drain, the state writer flushes, NATS drains and the po
 2. `ews` measures the distance to the nearest active `pipeline` zone line that applies to the
    vessel — global zones and its organization's own (Turf.js semantics, metres) — and classifies it; `collision` queries the neighbours within `COLLISION_SEARCH_RADIUS_NM`
    seen within `COLLISION_MAX_AGE_S`, aligns the candidate to the position's time (dead reckoning),
-   computes CPA/TCPA and the band with hysteresis.
+   computes CPA/TCPA and the band with hysteresis. An evaluation older than the pair's latest one —
+   the other vessel's newer report was handled first (vessels run concurrently) — changes nothing,
+   also right after that newer evaluation ended the pair.
 3. Each detector raises or resolves its alerts through the `AlertEmitter` (one state machine per
    `dedupKey`: raised → escalated → de-escalated / unchanged / suppressed → resolved) — the hook
    writes `events` **before** `alert.raised.v1` / `alert.resolved.v1` is published; repeats of an
@@ -203,9 +205,19 @@ raise alerts; `low` and `none` are not counted). A vessel counts in both groups 
 One statement over the partial index `vessel_state_at_risk_idx` (no `limit`: the list's 10 000 cap
 does not apply). The response echoes the `since` applied, `at` is when the counts were taken, and
 each group names its method (`ews.pipeline_distance_status`, `collision.cpa_tcpa`). The counts
-follow the stored states: a vessel that stops reporting keeps its last EWS status until `since`
-passes it (see the parity notes), a collision band falls back once the detector closes the pair.
-Status filters and `limit` are refused (`400 VALIDATION_FAILED`).
+follow the stored states. A vessel that stops reporting keeps its last EWS status until `since`
+passes it (see the parity notes). Its collision band falls back to `none` when the active
+collision detector ends the pair: on an evaluation without risk, or at its next 30 s tick once
+the pair was not evaluated for `COLLISION_MAX_AGE_S` of event time. A pair the previous active
+instance followed before a takeover or restart and that never reports again is not followed by
+the new one: its band falls back when the new active instance resolves the pair's restored alert
+(`COLLISION_MAX_AGE_S` of event time after its own first position at the earliest), resetting the
+stored band of each vessel of the pair it follows no other pair of (a newer evaluation wins; the
+change is published on `SAFETY` like any other). `since` must be an ISO-8601
+date-time that JavaScript's `Date` reads, on both routes: week and ordinal dates, the basic
+format, hour-only or colon-less times, comma fractions and signed years are refused like any
+malformed value (`400 VALIDATION_FAILED`, `code: 'isIso8601'`). Status filters and `limit` are
+refused (`400 VALIDATION_FAILED`).
 
 **Encounter filters and fields.** `active=true` keeps the encounters still in progress, judged per
 pair: the newest encounter of a pair is active while its latest sample has a band above `none` and
@@ -393,7 +405,8 @@ with `maxUnavailable: 0`, compose: start the new container before stopping the o
   waits for running detector calls, publishes pending resolutions, **reloads the open occurrences**
   from `events` (`DetectorEventsRepository.loadOpen`, replace semantics: what the previous instance
   raised is taken over and not raised again, what it resolved is forgotten), then the detectors'
-  `onActivated` runs (`collision` restarts its pair tracker seeded by the open alerts; `ews` resolves
+  `onActivated` runs (`collision` restarts its pair tracker seeded by the open alerts, the stored
+  bands stay until it evaluates the pair or resolves its restored alert, see **Stats**; `ews` resolves
   the open occurrences whose pipeline zone was deleted, deactivated or became another
   organization's while no instance acted on it). Only then is the position dispatched.
 - **Standby.** A standby still loads every `GEO` / `FLEET` change, but ticks (the collision
@@ -500,7 +513,9 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     published `alert.resolved.v1` (one after the cooldown, none after a re-raise within it, at once
     for an older occurrence), activation and standby (`deactivate()` / `activate()`: zone and
     vessel changes left to the active instance and resolved on activation, the collision tracker
-    starting over, housekeeping only while active, the window of restored alerts in event time),
+    starting over, housekeeping only while active, the window of restored alerts in event time, the
+    stored bands of a restored pair falling back when its alert is resolved without the pair being
+    followed),
     `onRepeated` throttling (`last_seen_at`) and the localizable texts of alerts and resolutions.
   - `src/detectors/alert-text.spec.ts` — key format, every key documented in this README, metre
     params; `src/modules/encounters/dto/encounter.dto.spec.ts` — vessel identities, encounter text,
@@ -509,10 +524,14 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     cursor); `src/domain/cpa.spec.ts` also covers `predictedCpaPositions`.
   - `src/consumers/projection-rebuild.service.spec.ts` — a failed rebuild is logged without the
     bound values of the statement (`sanitizeError`).
-  - `src/modules/vessel-states/safety-state.writer.spec.ts` — batching, heartbeat, retries;
-    `vessel-states.service.spec.ts` — the stats window (default 24 h, the list's `bbox` / `since`)
-    and the response with its method ids; `src/common/tenancy.spec.ts` — scopes and the
-    visibility of org-owned pipelines.
+  - `src/modules/vessel-states/safety-state.writer.spec.ts` — batching, heartbeat, retries,
+    collision resets (written after each round's reports, never held back by a steady flow of
+    them; merged with a pending report of the vessel: the newest part wins, the later call on a
+    tie; retried after a failure);
+    `vessel-states.service.spec.ts` — the stats window (default 24 h, the list's `bbox` / `since`),
+    the response with its method ids and `since` values ISO-8601 allows but `Date` cannot read
+    (refused by both queries); `src/common/tenancy.spec.ts` — scopes and the visibility of
+    org-owned pipelines.
 - **Integration tests** (`pnpm test:int`, Docker): the real `AppModule` against
   `timescale/timescaledb-ha:pg17` and `nats:2.11-alpine` started once by
   `test/support/global-setup.ts`, signed test JWTs:
@@ -537,10 +556,16 @@ To try the detectors locally, publish a `pipeline` zone (`geo.zone.upserted.v1`)
     `alert.resolved.v1` once the cooldown since the raise passed (not before), none when the
     condition returns within it (reopened, one open row).
   - `test/stats.int.test.ts` — `GET /safety/stats` over seeded states: the default 24 h window,
-    `since`, `bbox`, the same counts as the filtered `GET /safety/vessels`, the same counts for
-    every role (also for a vessel warned by another organization's pipeline), validation and
-    permission, and the plan on 20 000 states (the partial index `vessel_state_at_risk_idx`, no
-    sequential scan).
+    `since`, `bbox`, the same counts as the filtered `GET /safety/vessels`, the same counts for the
+    five roles with `safety:read` (also for a vessel warned by another organization's pipeline),
+    validation (also `since` values ISO-8601 allows but `Date` cannot read, on both routes: `400`,
+    never `500`) and permission, and the plan on 20 000 states (the partial index
+    `vessel_state_at_risk_idx`, no sequential scan).
+  - `test/takeover-states.int.test.ts` — a pair at high risk when A hands over to B, never
+    reported again: B keeps the band while the pair may still report, then resolves the restored
+    alert and both stored bands fall back to `none` (`vessel_state`, `GET /safety/stats`, the
+    list, `SAFETY`); the guard of the reset statement (a newer stored part, a band already `none`,
+    a vessel without a state).
   - `test/tenancy.int.test.ts` — an org-owned pipeline: no EWS for another organization's vessel;
     the owner's vessel is warned, the zone and distance are `null` on `SAFETY` and in REST for
     other tenants, the event is visible to the owner only, no owner organizations in alert data.
@@ -667,7 +692,13 @@ nearestPointOnLine(line, p))` in metres with Turf.js 7 (sphere R = 6 371 008.8 m
   written, so a crash loses at most one `SAFETY_STATE_FLUSH_MS` window, restored by the vessels'
   next positions; detector state (neighbours, encounters) is rebuilt from new positions after a
   restart or a takeover, seeded by the open alerts (a pair followed across a takeover gets a new
-  `encounterId`, and the previous encounter counts as ended).
+  `encounterId`, and the previous encounter counts as ended; the stored bands of a pair that never
+  reports again fall back when the new active instance resolves its restored alert — a `low` pair
+  raises no alert, so its band, which `GET /safety/stats` does not count, stays until the vessel
+  reports again). A band whose own fall-back was lost that way (a crash within one flush interval
+  after its pair was closed) has no open alert left to end: it stays — and counts in
+  `GET /safety/stats` — until the vessel reports again or its last position leaves `since` (24 h by
+  default). So do the bands left by 0.1.0 takeovers, which never reset them.
 
 ## Methodology & references
 

@@ -1,5 +1,6 @@
 import type { Principal } from '@darmawanweb/ais-its-contracts/auth';
 import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ListVesselStatesQuery } from './dto/list-vessel-states.query.js';
@@ -92,5 +93,48 @@ describe('SafetyStatsDto', () => {
       since: '2026-11-22T08:00:00.000Z',
       at: '2026-11-23T08:00:00.000Z',
     });
+  });
+});
+
+describe('since (GET /safety/vessels and GET /safety/stats)', () => {
+  /** The constraints `since` fails in both queries (as the validation pipe builds them). */
+  const failures = async (since: string) =>
+    Promise.all(
+      [ListVesselStatesQuery, SafetyStatsQuery].map(async (type) => {
+        const errors = await validate(plainToInstance(type, { since }));
+        return Object.keys(
+          errors.find((error) => error.property === 'since')?.constraints ?? {},
+        );
+      }),
+    );
+
+  it('refuses ISO-8601 forms that Date cannot read (they used to fail with 500)', async () => {
+    for (const since of [
+      '2026-11-23T10', // hour only
+      '2026-W48', // week date
+      '20261122', // basic format
+      '2026-327', // ordinal date
+      '2026-11-23T10:00:00,5Z', // comma fraction
+      '2026-11-23T1000', // no colon
+      '-2026-11-22T00:00:00Z', // signed year
+      '2026-11-23T10:00:00+07', // hour-only offset
+      'yesterday',
+    ])
+      expect(await failures(since), since).toEqual([
+        ['isIso8601'],
+        ['isIso8601'],
+      ]);
+  });
+
+  it('accepts the date-times it accepted before', async () => {
+    for (const since of [
+      '2026-11-23T07:30:00Z',
+      '2026-11-23T07:30:00.123Z',
+      '2026-11-23T07:30:00+07:00',
+      '2026-11-23T07:30:00.5+0700',
+      '2026-11-23T07:30',
+      '2026-11-23',
+    ])
+      expect(await failures(since), since).toEqual([[], []]);
   });
 });

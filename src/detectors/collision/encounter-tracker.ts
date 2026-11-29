@@ -64,11 +64,16 @@ const NO_RISK: VesselCollisionSummary = { risk: 'none', closest: null };
  * band above `none`, indexed by vessel. Evaluations older than the pair's
  * latest one are ignored (positions of different vessels are handled
  * concurrently and may arrive out of order), so the tracked band always
- * follows the newest evaluation.
+ * follows the newest evaluation — also right after the pair ended: the event
+ * time of its last evaluation is kept until {@link forgetEndedBefore}, so the
+ * lagging vessel's older report cannot open a new encounter (and alert) of a
+ * pair its partner's newer report already ended.
  */
 export class EncounterTracker {
   private readonly encounters = new Map<string, TrackedEncounter>();
   private readonly byVessel = new Map<number, Set<string>>();
+  /** Ended pairs: event time (ms) of their last evaluation. */
+  private readonly endedAt = new Map<string, number>();
 
   constructor(private readonly createId: () => string = newId) {}
 
@@ -89,6 +94,25 @@ export class EncounterTracker {
   clear(): void {
     this.encounters.clear();
     this.byVessel.clear();
+    this.endedAt.clear();
+  }
+
+  /**
+   * Whether an evaluation of the pair at `at` is older than its latest one,
+   * tracked or ended: such an evaluation must change nothing.
+   */
+  isStale(key: string, at: Date): boolean {
+    const latest =
+      this.encounters.get(key)?.measurement.at.getTime() ??
+      this.endedAt.get(key);
+    return latest !== undefined && at.getTime() < latest;
+  }
+
+  /** Drops the end times of pairs that ended before `cutoff` (event time). */
+  forgetEndedBefore(cutoff: Date): void {
+    for (const [key, at] of this.endedAt) {
+      if (at < cutoff.getTime()) this.endedAt.delete(key);
+    }
   }
 
   /** Keys of the pairs a vessel belongs to. */
@@ -111,17 +135,12 @@ export class EncounterTracker {
     measurement: PairMeasurement,
     sampleIntervalMs: number,
   ): EncounterTransition | undefined {
+    if (this.isStale(key, measurement.at)) return undefined;
     const existing = this.encounters.get(key);
-    if (
-      existing !== undefined &&
-      measurement.at.getTime() < existing.measurement.at.getTime()
-    ) {
-      return undefined;
-    }
     const tcpaMin = measurement.tcpaMin;
     if (risk === 'none' || tcpaMin === null) {
       if (existing === undefined) return undefined;
-      this.remove(existing);
+      this.remove(existing, measurement.at);
       return {
         key,
         encounterId: existing.encounterId,
@@ -149,6 +168,7 @@ export class EncounterTracker {
       lastSampleAt: sample ? measurement.at : lastSampleAt,
     };
     this.encounters.set(key, next);
+    this.endedAt.delete(key);
     this.index(mmsiA, key);
     this.index(mmsiB, key);
     return {
@@ -167,7 +187,7 @@ export class EncounterTracker {
   close(key: string): EncounterTransition | undefined {
     const existing = this.encounters.get(key);
     if (existing === undefined) return undefined;
-    this.remove(existing);
+    this.remove(existing, existing.measurement.at);
     return {
       key,
       encounterId: existing.encounterId,
@@ -233,8 +253,10 @@ export class EncounterTracker {
     keys.add(key);
   }
 
-  private remove(encounter: TrackedEncounter): void {
+  /** Untracks a pair; `lastEvaluatedAt` keeps older evaluations out (see the class). */
+  private remove(encounter: TrackedEncounter, lastEvaluatedAt: Date): void {
     this.encounters.delete(encounter.key);
+    this.endedAt.set(encounter.key, lastEvaluatedAt.getTime());
     for (const mmsi of [encounter.mmsiA, encounter.mmsiB]) {
       const keys = this.byVessel.get(mmsi);
       keys?.delete(encounter.key);
